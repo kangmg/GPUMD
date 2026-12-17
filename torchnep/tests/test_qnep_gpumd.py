@@ -31,6 +31,31 @@ def derive_network_only_model(source, destination):
     return destination
 
 
+def _is_legacy_nep_model(model_path: Path) -> bool:
+    for line in model_path.read_text(encoding="utf-8-sig").splitlines():
+        text = line.partition("#")[0].strip()
+        if text:
+            return text.split()[0].lower() != "nep"
+    return False
+
+
+def _run_gpumd_once(binary, gpumd_model_path: Path, case_dir: Path) -> subprocess.CompletedProcess:
+    (case_dir / "run.in").write_text(
+        f"potential {gpumd_model_path}\nkspace ewald\n"
+        "dump_xyz 1 result.xyz precision double force\n"
+        "dump_thermo 1\nvelocity 1e-24\ntime_step 1e-8\nensemble nve\nrun 1\n"
+    )
+    with (case_dir / "stdout.log").open("w") as stdout:
+        return subprocess.run(
+            [binary],
+            cwd=case_dir,
+            stdout=stdout,
+            stderr=subprocess.STDOUT,
+            check=False,
+            timeout=60,
+        )
+
+
 def run_gpumd_case(binary, model_path, structure_path, case_dir):
     case_dir.mkdir(parents=True, exist_ok=True)
     model = load_gpumd_reference(model_path)
@@ -38,30 +63,30 @@ def run_gpumd_case(binary, model_path, structure_path, case_dir):
     initial_positions = atoms.positions.copy()
     reference = model(QNEPStructure.from_atoms(atoms, model))
     write(case_dir / "model.xyz", atoms, format="extxyz")
-    gpumd_model_path = Path(model_path)
-    if CONVERTER.exists():
+    source_model_path = Path(model_path)
+    candidates = [source_model_path]
+    if CONVERTER.exists() and _is_legacy_nep_model(source_model_path):
         converted = case_dir / "model_v1.txt"
         subprocess.run(
-            [sys.executable, str(CONVERTER), str(gpumd_model_path), str(converted), "--force"],
+            [sys.executable, str(CONVERTER), str(source_model_path), str(converted), "--force"],
             check=True,
             capture_output=True,
             text=True,
         )
-        gpumd_model_path = converted
-    (case_dir / "run.in").write_text(
-        f"potential {gpumd_model_path}\nkspace ewald\n"
-        "dump_xyz 1 result.xyz precision double force\n"
-        "dump_thermo 1\nvelocity 1e-24\ntime_step 1e-8\nensemble nve\nrun 1\n"
-    )
-    with (case_dir / "stdout.log").open("w") as stdout:
-        subprocess.run(
-            [binary],
-            cwd=case_dir,
-            stdout=stdout,
-            stderr=subprocess.STDOUT,
-            check=True,
-            timeout=60,
+        candidates = [converted, source_model_path]
+    proc = None
+    for idx, gpumd_model_path in enumerate(candidates):
+        proc = _run_gpumd_once(binary, gpumd_model_path, case_dir)
+        if proc.returncode == 0:
+            break
+        log_text = (case_dir / "stdout.log").read_text(errors="replace")
+        can_fallback = (
+            idx + 1 < len(candidates) and "illegal potential model" in log_text.lower()
         )
+        if not can_fallback:
+            proc.check_returncode()
+    assert proc is not None
+    proc.check_returncode()
     energy = np.loadtxt(case_dir / "thermo.out")[2]
     result = read(case_dir / "result.xyz")
     forces = result.get_forces()
@@ -156,3 +181,46 @@ def test_cuda_reference_and_force_loss_match_cpu():
     )
     result.forces.square().mean().backward()
     assert all(torch.isfinite(weight.grad).all() for weight in gpu.charge_weights)
+
+
+def test_legacy_model_detection_and_gpumd_fallback(tmp_path, monkeypatch):
+    v1_file = tmp_path / "v1.txt"
+    v1_file.write_text("# comment\nnep 2 H O\nformat_version 1\n", encoding="utf-8")
+    assert not _is_legacy_nep_model(v1_file)
+    assert _is_legacy_nep_model(MODEL)
+
+    # Simulate a legacy GPUMD binary that rejects format_version 1 with
+    # "illegal potential model" and succeeds on the legacy nep4_charge2 file.
+    seen_models = []
+    atoms = read(STRUCTURE)
+    atoms.arrays["forces"] = np.zeros((len(atoms), 3))
+
+    def fake_run_once(binary, gpumd_model_path, case_dir):
+        seen_models.append(gpumd_model_path.name)
+        if gpumd_model_path.name == "model_v1.txt":
+            (case_dir / "stdout.log").write_text("Error text: illegal potential model.\n")
+            return subprocess.CompletedProcess([binary], 1)
+        (case_dir / "stdout.log").write_text("OK\n")
+        (case_dir / "thermo.out").write_text("0 0 -1.0\n")
+        write(case_dir / "result.xyz", atoms, format="extxyz")
+        return subprocess.CompletedProcess([binary], 0)
+
+    fake_bin = tmp_path / "fake_gpumd"
+    fake_bin.write_bytes(b"fake")
+    monkeypatch.setattr(sys.modules[__name__], "_run_gpumd_once", fake_run_once)
+    _, energy, _, _ = run_gpumd_case(fake_bin, MODEL, STRUCTURE, tmp_path / "case_ok")
+    assert energy == pytest.approx(-1.0)
+    assert seen_models == ["model_v1.txt", MODEL.name]
+
+    # Non-format errors must NOT silently fall back to the legacy model.
+    seen_models.clear()
+
+    def fake_run_oom(binary, gpumd_model_path, case_dir):
+        seen_models.append(gpumd_model_path.name)
+        (case_dir / "stdout.log").write_text("CUDA error: out of memory\n")
+        return subprocess.CompletedProcess([binary], 1)
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_gpumd_once", fake_run_oom)
+    with pytest.raises(subprocess.CalledProcessError):
+        run_gpumd_case(fake_bin, MODEL, STRUCTURE, tmp_path / "case_fail")
+    assert seen_models == ["model_v1.txt"]
