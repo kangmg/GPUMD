@@ -1,10 +1,14 @@
 GPUMD -- Graphics Processing Units Molecular Dynamics
 *****************************************************
 
-:program:`GPUMD` stands for *Graphics Processing Units Molecular Dynamics*.
-It is a general-purpose molecular dynamics (:term:`MD`) package fully implemented on graphics processing units (:term:`GPU`).
-In addition to :ref:`several empirical interatomic potentials <potentials>`, it supports :ref:`neuroevolution potential <nep_formalism>` (:term:`NEP`) models.
-:program:`GPUMD` also allows one to construct the latter type of models using the :ref:`nep executable <nep_executable>`.
+This manual describes molecular dynamics simulations, neuroevolution potential (:term:`NEP`) models, and Neural Slater-Koster (:term:`NeSK`) tight-binding models in :program:`GPUMD`.
+Start with the :doc:`introduction` and :doc:`installation`, then follow the guide for your task:
+
+* :ref:`Run a molecular dynamics simulation <gpumd_executable>` using an existing potential.
+* :ref:`Train or evaluate a NEP model <nep_executable>` using reference data.
+* :ref:`Train a NeSK model or predict electronic bands <nesk_executable>` using atomic structures and reference band energies.
+
+The :doc:`theory/index` and :ref:`interatomic potential descriptions <potentials>` explain the methods used in these calculations.
 
 .. toctree::
    :maxdepth: 2
@@ -21,6 +25,7 @@ In addition to :ref:`several empirical interatomic potentials <potentials>`, it 
 
    gpumd/index
    nep/index
+   nesk/index
 
 .. toctree::
    :maxdepth: 2
