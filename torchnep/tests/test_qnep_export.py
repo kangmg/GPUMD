@@ -71,10 +71,7 @@ def test_native_roundtrip_preserves_predictions_and_weights(
 
 def test_import_checkpoint_export_preserves_native_bec_metadata(tmp_path: Path) -> None:
     # Given an independently authored native model with its BEC scale.
-    source = (
-        Path(__file__).resolve().parents[2]
-        / "tests_pytest/fixtures/models/qnep_mode2_water.txt"
-    )
+    source = Path(__file__).resolve().parent / "data/qnep_mode2_water_legacy.txt"
     original = [float(line) for line in source.read_text().splitlines()[6:]]
     model = load_gpumd_reference(source)
     output = tmp_path / "nep.txt"

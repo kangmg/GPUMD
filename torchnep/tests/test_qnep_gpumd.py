@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -12,10 +13,12 @@ from ase.io import read, write
 from torchnep.qnep import QNEPStructure, load_gpumd_reference
 
 ROOT = Path(__file__).resolve().parents[2]
-MODEL = ROOT / "tests_pytest/fixtures/models/qnep_mode2_water.txt"
-STRUCTURE = ROOT / "tests_pytest/fixtures/structures/water-nat63-from-md.xyz"
-BATIO3_MODEL = ROOT / "tests_pytest/fixtures/models/qnep_mode2_BaTiO3.txt"
-BATIO3_STRUCTURE = ROOT / "tests_pytest/fixtures/structures/BaTiO3-nat40-rattled.xyz"
+DATA = Path(__file__).resolve().parent / "data"
+MODEL = DATA / "qnep_mode2_water_legacy.txt"
+STRUCTURE = ROOT / "tests/pytest/fixtures/structures/water-nat63-from-md.xyz"
+BATIO3_MODEL = DATA / "qnep_mode2_BaTiO3_legacy.txt"
+BATIO3_STRUCTURE = ROOT / "tests/pytest/fixtures/structures/BaTiO3-nat40-rattled.xyz"
+CONVERTER = ROOT / "potentials/nep/nep_model_converter.py"
 
 
 def derive_network_only_model(source, destination):
@@ -35,8 +38,18 @@ def run_gpumd_case(binary, model_path, structure_path, case_dir):
     initial_positions = atoms.positions.copy()
     reference = model(QNEPStructure.from_atoms(atoms, model))
     write(case_dir / "model.xyz", atoms, format="extxyz")
+    gpumd_model_path = Path(model_path)
+    if CONVERTER.exists():
+        converted = case_dir / "model_v1.txt"
+        subprocess.run(
+            [sys.executable, str(CONVERTER), str(gpumd_model_path), str(converted), "--force"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        gpumd_model_path = converted
     (case_dir / "run.in").write_text(
-        f"potential {model_path}\nkspace ewald\n"
+        f"potential {gpumd_model_path}\nkspace ewald\n"
         "dump_xyz 1 result.xyz precision double force\n"
         "dump_thermo 1\nvelocity 1e-24\ntime_step 1e-8\nensemble nve\nrun 1\n"
     )

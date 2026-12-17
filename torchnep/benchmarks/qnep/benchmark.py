@@ -53,7 +53,7 @@ def base_structure(atoms: int) -> QNEPStructure:
             torch.diag(torch.tensor([5., 5.5, 6.], dtype=torch.float64)),
             torch.tensor([1, 0, 0], dtype=torch.long),
         )
-    water = next(iread(ROOT / "tests_pytest/fixtures/structures/water-nat63-from-md.xyz", index=0))
+    water = next(iread(ROOT / "tests/pytest/fixtures/structures/water-nat63-from-md.xyz", index=0))
     if atoms > 63:
         water = water.repeat((2, 2, 1))
     assert len(water) == atoms
