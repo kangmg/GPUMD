@@ -115,14 +115,22 @@ def restore_training_state(
     if model.config != state.model_config:
         raise QNEPError("resume model config mismatch")
     current = model.state_dict()
-    if current.keys() != state.model_state.keys():
+    saved_state = dict(state.model_state)
+    if (
+        "nep.energy_reference" in current
+        and "nep.energy_reference" not in saved_state
+    ):
+        saved_state["nep.energy_reference"] = torch.zeros_like(
+            current["nep.energy_reference"]
+        )
+    if current.keys() != saved_state.keys():
         raise QNEPError("resume model state keys mismatch")
     for name, tensor in current.items():
-        saved = state.model_state[name]
+        saved = saved_state[name]
         if tensor.shape != saved.shape or tensor.dtype != saved.dtype:
             raise QNEPError(f"resume model state mismatch: {name}")
     _validate_restore_inputs(optimizer, shuffle_generator, state)
-    model.load_state_dict(state.model_state, strict=True)
+    model.load_state_dict(saved_state, strict=True)
     optimizer.load_state_dict(dict(state.optimizer_state))
     torch.set_rng_state(state.cpu_rng_state)
     if state.device_rng_states:

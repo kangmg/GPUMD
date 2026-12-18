@@ -53,7 +53,9 @@ def test_cli_trains_checkpoint_consumed_by_ase(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "nep=" in result.stdout
-    assert (tmp_path / "nep.txt").read_text().startswith("nep4_charge2 2 H O\n")
+    assert (tmp_path / "nep.txt").read_text().startswith(
+        "nep 2 H O\nformat_version 1\nmodel qnep2\n"
+    )
     atoms.calc = QNEPCalculator(load_checkpoint(tmp_path / "qnep.pt"))
     assert np.isfinite(atoms.get_potential_energy())
     assert np.isfinite(atoms.get_forces()).all()

@@ -32,7 +32,7 @@ stage2_lambda_e  2.0
 | `cutoff` | `8 4` | Radial and angular cutoff in Å. Per species, as in GPUMD: `cutoff rR1 rA1 rR2 rA2 …`, one radial/angular pair per element in `type` order; an element pair uses the mean of the two values. |
 | `n_max` | `6 6` | Radial and angular expansion orders. |
 | `basis_size` | `6 6` | Chebyshev basis size, radial and angular. |
-| `l_max` | `4 1 0` | `L_3b q_222 q_1111 q_112 q_123 q_233 q_134`: the largest L of the 3-body terms (1–8), then up to six flags that switch on each higher-body invariant (GPUMD order). |
+| `l_max` | `4 2 0` | `L_3b q_222 q_1111 q_112 q_123 q_233 q_134`: the largest L of the 3-body terms (1–8), then up to six flags that switch on each higher-body invariant (GPUMD order). |
 | `neuron` | `30` | Neurons in the hidden layer. |
 | `zbl` | off | ZBL outer cutoff in Å; switches on the short-range repulsion. A file name instead of a number (`zbl zbl.in`) reads GPUMD's flexible ZBL table. |
 | `use_typewise_cutoff_zbl` | off | `use_typewise_cutoff_zbl <factor>`: per-pair ZBL outer cutoff = min(factor × (R<sub>i</sub> + R<sub>j</sub>), `zbl`) with covalent radii R, inner cutoff 0. The factor is required (0.7 recommended, ≥ 0.5). |
@@ -43,7 +43,7 @@ Checked when `nep.in` is read:
 
 - the angular cutoff is ≥ 3 Å and ≤ the radial cutoff, for every species;
 - the radial cutoff is ≤ 100 Å;
-- the ZBL outer cutoff (`zbl`, and every row of `zbl.in`) is between 1 and 3 Å, so ZBL always lies inside the angular neighbor list.
+- the ZBL outer cutoff (`zbl`, and every row of `zbl.in`) is between 1 and 4 Å and at most the smallest angular cutoff, so ZBL always lies inside the angular neighbor list.
 
 ### Flexible ZBL
 
@@ -92,5 +92,6 @@ To change only the cutoffs, keep the universal coefficients `0.18175 3.1998 0.50
 | `reciprocal_cutoff_factor` | `1.0` | Reciprocal-space cutoff factor for `torchnep.qnep`. |
 | `sqrt_epsilon_inf` | `1.0` | High-frequency dielectric factor metadata for `torchnep.qnep`. |
 | `seed` | `0` | Random seed forwarded to `torchnep.qnep` training. |
+| `nep_compile` | `on` | Upstream GPUMD NVRTC JIT toggle (`on`/`off` or `1`/`0`); accepted for GPUMD `nep.in` compatibility (ignored by TorchNEP). |
 
 The monitored loss is the validation loss when a validation set is used, otherwise the training loss. Options that are not hyperparameter values — device, precision, validation data, checkpoints — are arguments of the Python function; see [Training](training.md#runtime-arguments).

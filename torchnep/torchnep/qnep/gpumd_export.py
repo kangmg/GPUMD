@@ -7,10 +7,16 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Final, Protocol
 
+import numpy as np
 import torch
 
 from ..constants import ELEMENTS
 from ..model import NEPModel
+from ..nep_format import (
+    FLOAT32_MIN_SUBNORMAL,
+    format_v1_header_and_blocks,
+    sanitize_float32_array,
+)
 from .errors import QNEPError
 
 MAX_NEIGHBORS: Final = 819
@@ -103,7 +109,9 @@ def _parameter_blocks(
     yield "q_scaler", state["nep.q_scaler"], (dim,)
 
 
-def validate_gpumd_export(model: _ExportModel) -> None:
+def validate_gpumd_export(
+    model: _ExportModel, *, allow_subnormal_flush: bool = False
+) -> None:
     """Reject configurations or parameters not representable by native mode 2."""
     config, nep = model.config, model.nep
     if config.reciprocal_cutoff_factor != 1.0:
@@ -133,6 +141,23 @@ def validate_gpumd_export(model: _ExportModel) -> None:
         model.charge_weights
     ) != len(config.type_names):
         raise QNEPError("native qNEP network count differs from configured elements")
+    eref = nep.energy_reference
+    if not torch.isfinite(eref).all():
+        raise QNEPError("native qNEP parameters must be finite: energy_reference")
+    if not allow_subnormal_flush:
+        eref64 = eref.detach().to(device="cpu", dtype=torch.float64)
+        if bool(
+            (
+                (eref64 != 0.0)
+                & (
+                    (eref64.abs() < FLOAT32_MIN_SUBNORMAL)
+                    | (eref64.to(torch.float32) == 0.0)
+                )
+            ).any()
+        ):
+            raise QNEPError(
+                "native qNEP parameters underflow float32: energy_reference"
+            )
     for name, tensor, shape in _parameter_blocks(model):
         if tuple(tensor.shape) != shape:
             raise QNEPError(f"native qNEP parameter shape is invalid: {name}")
@@ -141,38 +166,54 @@ def validate_gpumd_export(model: _ExportModel) -> None:
             or not torch.isfinite(tensor.to(torch.float32)).all()
         ):
             raise QNEPError(f"native qNEP parameters must be finite in float32: {name}")
+        if not allow_subnormal_flush:
+            t64 = tensor.detach().to(device="cpu", dtype=torch.float64)
+            if bool(
+                (
+                    (t64 != 0.0)
+                    & (
+                        (t64.abs() < FLOAT32_MIN_SUBNORMAL)
+                        | (t64.to(torch.float32) == 0.0)
+                    )
+                ).any()
+            ):
+                raise QNEPError(f"native qNEP parameters underflow float32: {name}")
 
 
 def export_gpumd(
-    model: _ExportModel, path: str | Path, *, format_version: int = 0
+    model: _ExportModel, path: str | Path, *, format_version: int = 1
 ) -> None:
-    """Atomically write native qNEP2 (legacy nep4_charge2 or format_version 1).
+    """Atomically write native qNEP2 (format_version 1 default, or legacy nep4_charge2).
 
     Both neighbor capacities are 819, enlarged to 1024 by GPUMD. The BEC-only
     sqrt_epsilon_inf metadata is preserved; the default 1.0 is not a fitted
-    dielectric response. The destination parent directory must already exist.
+    dielectric response. Sub-float32-min values are flushed to 0.0 so upstream
+    GPUMD's strict ``to_float()`` parser accepts the exported file. The
+    destination parent directory must already exist.
     """
     if format_version not in (0, 1):
         raise QNEPError(f"format_version must be 0 or 1, got {format_version!r}")
-    validate_gpumd_export(model)
+    validate_gpumd_export(model, allow_subnormal_flush=True)
     config = model.config
-    eref = model.nep.energy_reference.detach().to(device="cpu", dtype=torch.float64)
+    eref = sanitize_float32_array(
+        model.nep.energy_reference.detach().to(device="cpu", dtype=torch.float64).numpy()
+    )
     if format_version == 1:
-        from ..nep_format import format_v1_header_and_blocks
-
         types = len(config.type_names)
         param_lines: list[str] = []
         q_lines: list[str] = []
         for name, tensor, _ in _parameter_blocks(model):
             t = tensor.detach().to(device="cpu", dtype=torch.float64)
             if name == "q_scaler":
-                q_lines = [f"{v.item():.17e}" for v in t.reshape(-1)]
+                q_arr = sanitize_float32_array(t.reshape(-1).numpy())
+                q_lines = [f"{v:.17e}" for v in q_arr]
                 continue
             if name in ("c_param_2", "c_param_3"):
                 # _parameter_blocks yields legacy (n+1, b+1, nt, nt); format_version 1
                 # uses channel-major (nt, nt, n+1, b+1).
                 t = t.permute(2, 3, 0, 1).contiguous()
-            param_lines.extend(f"{v.item():.17e}" for v in t.reshape(-1))
+            p_arr = sanitize_float32_array(t.reshape(-1).numpy())
+            param_lines.extend(f"{v:.17e}" for v in p_arr)
         text = format_v1_header_and_blocks(
             model_name="qnep2",
             type_names=config.type_names,
@@ -188,14 +229,14 @@ def export_gpumd(
             basis_size_angular=config.basis_size_angular,
             l_max_tokens=[str(value) for value in config.l_max],
             num_neurons=config.neuron,
-            energy_reference=[float(eref[i].item()) for i in range(types)],
+            energy_reference=[float(eref[i]) for i in range(types)],
             zbl_line=None,
             parameters_channel_major=param_lines,
             q_scaler=q_lines,
         )
     else:
-        if torch.any(eref != 0.0):
-            if not torch.all(eref == eref[0]):
+        if np.any(eref != 0.0):
+            if not np.all(eref == eref[0]):
                 raise QNEPError(
                     "legacy nep4_charge2 cannot encode distinct per-type energy_reference; "
                     "pass format_version=1 to export_gpumd"
@@ -210,10 +251,13 @@ def export_gpumd(
             f"ANN {config.neuron} 0",
         ]
         for name, tensor, _ in _parameter_blocks(model):
-            values = tensor.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
-            if name == "b1" and torch.any(eref != 0.0):
+            values = (
+                tensor.detach().to(device="cpu", dtype=torch.float64).reshape(-1).numpy()
+            )
+            if name == "b1" and np.any(eref != 0.0):
                 values = values - eref[0]
-            lines.extend(f"{value.item():.17e}" for value in values)
+            values = sanitize_float32_array(values)
+            lines.extend(f"{value:.17e}" for value in values)
         text = "\n".join(lines) + "\n"
     destination = Path(path)
     temporary: Path | None = None

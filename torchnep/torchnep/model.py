@@ -225,12 +225,13 @@ class NEPModel(nn.Module):
         ])
         # One shared output bias (GPUMD convention: single common b1)
         self.b1 = nn.Parameter(torch.tensor(0.0))
-        # Per-type energy reference (GPUMD format_version 1; non-persistent so
-        # strict=True loading of legacy state_dicts stays unaffected)
+        # Per-type energy reference (GPUMD format_version 1). Persisted in
+        # state_dict so .pt checkpoints retain per-type offsets; legacy
+        # checkpoints without this key default to zeros in _load_from_state_dict.
         self.register_buffer(
             "energy_reference",
-            torch.zeros(self.num_types, dtype=torch.float64),
-            persistent=False,
+            torch.zeros(self.num_types),
+            persistent=True,
         )
 
         # q_scaler (computed from data, not learned)
@@ -242,6 +243,30 @@ class NEPModel(nn.Module):
         self.register_buffer("_c5b", torch.tensor(C5B, dtype=torch.float64))
         self.register_buffer("_c4b2", torch.tensor(C4B2, dtype=torch.float64))
         self.register_load_state_dict_post_hook(NEPModel._restore_constants)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        eref_key = prefix + "energy_reference"
+        if eref_key not in state_dict:
+            state_dict = dict(state_dict)
+            state_dict[eref_key] = torch.zeros_like(self.energy_reference)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     @staticmethod
     def _restore_constants(module, incompatible_keys):
@@ -315,7 +340,7 @@ class NEPModel(nn.Module):
             else:
                 dummy_accum = dummy_accum + net(dummy_q).sum()
         Ei = Ei + dummy_accum * 0.0
-        return Ei - self.b1 + self.energy_reference[atom_types]
+        return Ei - self.b1 + self.energy_reference[atom_types].to(dtype=Ei.dtype)
 
     def compute_properties(self, rij_rad, rij_ang, pi_rad, pj_rad,
                            pi_ang, pj_ang, atom_types, N,
@@ -472,7 +497,7 @@ class NEPModel(nn.Module):
             Fp = torch.bmm(W0, (W1 * (1.0 - h * h)).unsqueeze(-1)).squeeze(-1)
 
         Fp = Fp * self.q_scaler  # absorb q_scaler into Fp
-        Ei = Ei - self.b1 + self.energy_reference[at]  # shared bias + format_version 1 ref
+        Ei = Ei - self.b1 + self.energy_reference[at].to(dtype=Ei.dtype)  # shared bias + format_version 1 ref
 
         # ZBL — branch-free table variant, fully inside the compiled graph
         # (energy over all angular pairs; fc is exactly zero beyond the
@@ -676,12 +701,12 @@ class NEPModel(nn.Module):
                     phi_pair=self.zbl_phi_pair)
 
     def save_nep_txt(self, path: str, max_NN_radial: int,
-                     max_NN_angular: int, *, format_version: int = 0):
+                     max_NN_angular: int, *, format_version: int = 1):
         """Save model to GPUMD nep.txt format.
 
-        ``format_version=0`` (default) writes legacy ``nep4`` / ``nep4_zbl``.
-        ``format_version=1`` writes upstream GPUMD ``format_version 1`` with
-        channel-major ``c_ij``, ``energy_reference``, and ``@`` data blocks.
+        ``format_version=1`` (default) writes upstream GPUMD ``format_version 1``
+        with channel-major ``c_ij``, ``energy_reference``, and ``@`` data blocks.
+        ``format_version=0`` writes legacy ``nep4`` / ``nep4_zbl``.
 
         ``max_NN_radial`` / ``max_NN_angular`` are mandatory: GPUMD's nep.txt
         parser requires the cutoff line to always carry 4 numbers
@@ -689,6 +714,12 @@ class NEPModel(nn.Module):
         Compute them from the training set via
         :func:`torchnep.train.compute_max_neighbors`.
         """
+        from .nep_format import (
+            flush_float32_underflow,
+            format_v1_header_and_blocks,
+            sanitize_float32_array,
+        )
+
         if format_version not in (0, 1):
             raise ValueError(f"format_version must be 0 or 1, got {format_version!r}")
         if max_NN_radial <= 0 or max_NN_angular <= 0:
@@ -700,7 +731,9 @@ class NEPModel(nn.Module):
                 f"max_NN_angular={max_NN_angular}. "
                 "Use torchnep.train.compute_max_neighbors(structures) to "
                 "obtain them.")
-        eref = self.energy_reference.detach().cpu().numpy().astype(np.float64)
+        eref = sanitize_float32_array(
+            self.energy_reference.detach().cpu().numpy().astype(np.float64)
+        )
         zbl_line = None
         if self.zbl is not None:
             tw = self.zbl_typewise_factor
@@ -731,25 +764,31 @@ class NEPModel(nn.Module):
         lmax_tokens = [str(x) for x in lmax_flags]
 
         if format_version == 1:
-            from .nep_format import format_v1_header_and_blocks
-
             param_lines = []
             for t in range(self.num_types):
                 net = self.fitting_nets[t]
-                w0 = net.w0.detach().cpu().numpy().T  # (neurons, dim)
+                w0 = sanitize_float32_array(net.w0.detach().cpu().numpy().T)  # (neurons, dim)
                 param_lines.extend(f"{v:.10e}" for v in w0.flat)
-                param_lines.extend(f"{v:.10e}" for v in net.b0.detach().cpu().numpy())
-                param_lines.extend(f"{v:.10e}" for v in net.w1.detach().cpu().numpy())
-            param_lines.append(f"{self.b1.item():.10e}")
+                b0 = sanitize_float32_array(net.b0.detach().cpu().numpy())
+                param_lines.extend(f"{v:.10e}" for v in b0.flat)
+                w1 = sanitize_float32_array(net.w1.detach().cpu().numpy())
+                param_lines.extend(f"{v:.10e}" for v in w1.flat)
+            param_lines.append(f"{flush_float32_underflow(self.b1.item()):.10e}")
             # format_version 1 uses channel-major (nt, nt, n+1, b+1) == c_param layout!
-            c2 = self.c_param_2.detach().cpu().numpy()
+            c2 = sanitize_float32_array(self.c_param_2.detach().cpu().numpy())
             param_lines.extend(f"{v:.10e}" for v in c2.flat)
             if self.c_param_3 is not None:
-                c3 = self.c_param_3.detach().cpu().numpy()
+                c3 = sanitize_float32_array(self.c_param_3.detach().cpu().numpy())
                 param_lines.extend(f"{v:.10e}" for v in c3.flat)
-            q_lines = [f"{v:.10e}" for v in self.q_scaler.detach().cpu().numpy()]
+            q_arr = sanitize_float32_array(self.q_scaler.detach().cpu().numpy())
+            q_lines = [f"{v:.10e}" for v in q_arr.flat]
             zbl_lines = (
-                [f"{v:.10e}" for v in self.zbl_flexible.detach().cpu().numpy().reshape(-1)]
+                [
+                    f"{v:.10e}"
+                    for v in sanitize_float32_array(
+                        self.zbl_flexible.detach().cpu().numpy().reshape(-1)
+                    ).flat
+                ]
                 if self.zbl_flexible is not None
                 else None
             )
@@ -801,33 +840,39 @@ class NEPModel(nn.Module):
         # Per-type NN weights
         for t in range(self.num_types):
             net = self.fitting_nets[t]
-            w0 = net.w0.detach().cpu().numpy().T  # (neurons, dim)
+            w0 = sanitize_float32_array(net.w0.detach().cpu().numpy().T)  # (neurons, dim)
             for v in w0.flat:
                 lines.append(f"  {v:.10e}")
-            for v in net.b0.detach().cpu().numpy():
+            for v in sanitize_float32_array(net.b0.detach().cpu().numpy()).flat:
                 lines.append(f"  {v:.10e}")
-            for v in net.w1.detach().cpu().numpy():
+            for v in sanitize_float32_array(net.w1.detach().cpu().numpy()).flat:
                 lines.append(f"  {v:.10e}")
 
         # Common output bias (shared across all types — GPUMD convention)
-        lines.append(f"  {b1_out:.10e}")
+        lines.append(f"  {flush_float32_underflow(b1_out):.10e}")
 
         # c2: stored as (n_max+1, basis+1, nt, nt)
-        c2 = self.c_param_2.detach().cpu().numpy().transpose(2, 3, 0, 1)
+        c2 = sanitize_float32_array(
+            self.c_param_2.detach().cpu().numpy().transpose(2, 3, 0, 1)
+        )
         for v in c2.flat:
             lines.append(f"  {v:.10e}")
         if self.c_param_3 is not None:
-            c3 = self.c_param_3.detach().cpu().numpy().transpose(2, 3, 0, 1)
+            c3 = sanitize_float32_array(
+                self.c_param_3.detach().cpu().numpy().transpose(2, 3, 0, 1)
+            )
             for v in c3.flat:
                 lines.append(f"  {v:.10e}")
 
-        for v in self.q_scaler.detach().cpu().numpy():
+        for v in sanitize_float32_array(self.q_scaler.detach().cpu().numpy()).flat:
             lines.append(f"  {v:.10e}")
 
         # flexible ZBL table (rc_inner rc_outer a1..a8 per element pair, GPUMD
         # zbl.in order) — GPUMD / NEP_CPU / LAMMPS read it from here
         if self.zbl_flexible is not None:
-            for v in self.zbl_flexible.detach().cpu().numpy().reshape(-1):
+            for v in sanitize_float32_array(
+                self.zbl_flexible.detach().cpu().numpy().reshape(-1)
+            ).flat:
                 lines.append(f"  {v:.10e}")
 
         with open(path, "w") as f:

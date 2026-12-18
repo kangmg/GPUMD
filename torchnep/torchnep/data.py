@@ -363,7 +363,7 @@ def read_zbl_in(filename: str, num_types: int) -> List[List[float]]:
 
 # Cutoff rules (checked for nep.in and for every NEPModel): angular cutoff
 # >= 3 A and <= radial cutoff (per species), radial cutoff <= 100 A, ZBL
-# outer cutoff within [1, 3] A (GPUMD's documented range; the universal
+# outer cutoff within [1, 4] A (GPUMD's documented range; the universal
 # value and every zbl.in row), typewise ZBL factor >= 0.5 (given explicitly).
 # The ZBL term is
 # evaluated on the ANGULAR neighbor list, so the ZBL outer cutoff must not
@@ -371,7 +371,7 @@ def read_zbl_in(filename: str, num_types: int) -> List[List[float]]:
 # checked explicitly): pairs beyond that list would silently lose their ZBL.
 MIN_ANGULAR_CUTOFF = 3.0
 MAX_RADIAL_CUTOFF = 100.0
-ZBL_RC_OUTER_RANGE = (1.0, 3.0)
+ZBL_RC_OUTER_RANGE = (1.0, 4.0)
 MIN_TYPEWISE_ZBL_FACTOR = 0.5
 
 
@@ -421,7 +421,7 @@ NEP_IN_KEYWORDS = (
     "stage2_lambda_e", "stage2_lambda_f", "stage2_lambda_v",
     "stage2_scheduler_patience", "stage2_scheduler_factor",
     "charge_mode", "lambda_q", "reciprocal_cutoff_factor",
-    "sqrt_epsilon_inf", "seed",
+    "sqrt_epsilon_inf", "seed", "nep_compile",
 )
 
 
@@ -485,6 +485,20 @@ def parse_nep_in(filename: str) -> Dict:
                 params["sqrt_epsilon_inf"] = float(parts[1])
             elif key == "seed":
                 params["seed"] = int(parts[1])
+            elif key == "nep_compile":
+                if len(parts) != 2:
+                    raise ValueError(
+                        "nep.in: 'nep_compile' takes one value (on/off or 1/0)"
+                    )
+                val = parts[1].lower()
+                if val in ("on", "1"):
+                    params["nep_compile"] = True
+                elif val in ("off", "0"):
+                    params["nep_compile"] = False
+                else:
+                    raise ValueError(
+                        f"nep.in nep_compile must be on/off or 1/0, got {parts[1]!r}"
+                    )
             elif key == "zbl":
                 # "zbl <cutoff>"  -> universal ZBL with that outer cutoff;
                 # "zbl <file>"    -> flexible ZBL: per-element-pair cutoffs
@@ -622,7 +636,7 @@ def parse_nep_in(filename: str) -> Dict:
     params.setdefault("n_max_angular", 6)
     params.setdefault("basis_size_radial", 6)
     params.setdefault("basis_size_angular", 6)
-    params.setdefault("l_max", [4, 1, 0])
+    params.setdefault("l_max", [4, 2, 0])
     params.setdefault("neuron", 30)
 
     # Defaults — training hyperparameters (match train_nep / train_nep_sharded)

@@ -111,7 +111,7 @@ def _legacy_model(arguments: argparse.Namespace) -> QNEPModel:
 
 def _legacy_train(arguments: argparse.Namespace) -> None:
     model = _legacy_model(arguments)
-    validate_gpumd_export(model)
+    validate_gpumd_export(model, allow_subnormal_flush=True)
     native_path = Path("nep.txt") if arguments.output is None else arguments.output
     if native_path.resolve() == arguments.checkpoint.resolve():
         raise QNEPError("--output and --checkpoint must name different files")

@@ -409,16 +409,22 @@ def _numbers(path):
 @pytest.mark.parametrize("name", NAMES)
 def test_nep_txt_header_and_round_trip(name, tmp_path):
     """The model the trainer builds writes the ZBL line GPUMD writes for the
-    same nep.in (fitness.cu: ``zbl rc_inner rc_outer [factor]``, ``zbl 0 0``
-    plus the zbl.in table after the q_scaler), every number survives the
-    round trip, and the calculator reads the settings back."""
+    same nep.in (format_version 1 by default: ``zbl rc_inner rc_outer [factor]``,
+    ``zbl 0 0`` plus ``@ zbl_parameters``), every number survives the round trip
+    in both v1 and legacy v0, and the calculator reads the settings back."""
+    from torchnep.nep_format import parse_nep_txt
+
     s = spec(name)
     out = tmp_path / "nep.txt"
     cut = next(ln for ln in nep_txt(name).read_text().splitlines() if ln.startswith("cutoff"))
-    _model(name).save_nep_txt(str(out), *(int(x) for x in cut.split()[-2:]))
+    nn_r, nn_a = (int(x) for x in cut.split()[-2:])
+    _model(name).save_nep_txt(str(out), nn_r, nn_a)
     lines = out.read_text().splitlines()
-    assert lines[0].split()[0] == "nep4_zbl"
-    zbl = [float(x) for x in lines[1].split()[1:]]
+    assert lines[0].split()[0] == "nep"
+    assert lines[1] == "format_version 1"
+    assert lines[2] == "model nep"
+    zbl_line = next(ln for ln in lines[:10] if ln.startswith("zbl "))
+    zbl = [float(x) for x in zbl_line.split()[1:]]
     if s.table is not None:
         assert zbl == [0.0, 0.0]
         n = len(s.table)
@@ -428,7 +434,16 @@ def test_nep_txt_header_and_round_trip(name, tmp_path):
         assert zbl == [s.zbl / 2, s.zbl, s.factor]
     else:
         assert zbl == [s.zbl / 2, s.zbl]
-    np.testing.assert_array_equal(_numbers(out), _numbers(nep_txt(name)))
+    parsed_out = parse_nep_txt(out)
+    parsed_ref = parse_nep_txt(nep_txt(name))
+    np.testing.assert_array_equal(parsed_out.parameters, parsed_ref.parameters)
+    np.testing.assert_array_equal(parsed_out.q_scaler, parsed_ref.q_scaler)
+    if s.table is not None:
+        np.testing.assert_array_equal(parsed_out.zbl_parameters, parsed_ref.zbl_parameters)
+    # Explicit legacy format_version=0 still matches legacy fixture bit-for-bit
+    out_v0 = tmp_path / "nep_v0.txt"
+    _model(name).save_nep_txt(str(out_v0), nn_r, nn_a, format_version=0)
+    np.testing.assert_array_equal(_numbers(out_v0), _numbers(nep_txt(name)))
     calc = NEPCalculator(str(out), dtype=torch.float64)
     if s.table is None:
         assert (calc.zbl_rc_outer, calc.zbl_typewise_factor) == (s.zbl, s.factor)

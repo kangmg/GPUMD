@@ -99,7 +99,11 @@ def test_slim_model_is_exact_on_the_kept_elements(tmp_path, key):
     model.load_weights_from_nep_txt(str(DATA_DIR / MODELS[key][0]))
     slim = slim_model(model, ["Ni", "Cr"])
     slim.save_nep_txt(str(tmp_path / "slim.txt"), 200, 100)
-    assert (tmp_path / "slim.txt").read_text().split()[:4] == ["nep4_zbl", "2", "Ni", "Cr"]
+    slim_lines = (tmp_path / "slim.txt").read_text().splitlines()
+    assert slim_lines[0].split() == ["nep", "2", "Ni", "Cr"]
+    assert slim_lines[1] == "format_version 1"
+    assert slim_lines[2] == "model nep"
+    assert slim_lines[3].startswith("zbl ")
     frames = _compressed()
     for got, ref in zip(_efv(tmp_path / "slim.txt", frames), _efv(DATA_DIR / MODELS[key][0], frames)):
         np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)

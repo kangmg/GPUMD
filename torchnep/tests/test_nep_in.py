@@ -99,7 +99,21 @@ def test_documented_keywords_are_the_supported_ones():
     ("version 3", "only implements NEP4"),
     ("lr_scheduler cosine", "lr_scheduler must be"),
     ("use_typewise_cutoff_zbl", "needs the factor"),
+    ("nep_compile maybe", "nep_compile must be"),
+    ("nep_compile", "takes one value"),
 ])
 def test_invalid_values_are_rejected(tmp_path, line, message):
     with pytest.raises(ValueError, match=message):
         _parse(tmp_path, "type 1 Cr\n" + line + "\n")
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("on", True),
+    ("off", False),
+    ("1", True),
+    ("0", False),
+])
+def test_nep_compile_and_default_lmax(tmp_path, raw, expected):
+    cfg = _parse(tmp_path, f"type 1 Cr\nnep_compile {raw}\n")
+    assert cfg["nep_compile"] is expected
+    assert cfg["l_max"] == [4, 2, 0]
