@@ -143,28 +143,78 @@ def validate_gpumd_export(model: _ExportModel) -> None:
             raise QNEPError(f"native qNEP parameters must be finite in float32: {name}")
 
 
-def export_gpumd(model: _ExportModel, path: str | Path) -> None:
-    """Atomically write native nep4_charge2 with conservative neighbor capacity.
+def export_gpumd(
+    model: _ExportModel, path: str | Path, *, format_version: int = 0
+) -> None:
+    """Atomically write native qNEP2 (legacy nep4_charge2 or format_version 1).
 
     Both neighbor capacities are 819, enlarged to 1024 by GPUMD. The BEC-only
     sqrt_epsilon_inf metadata is preserved; the default 1.0 is not a fitted
     dielectric response. The destination parent directory must already exist.
     """
+    if format_version not in (0, 1):
+        raise QNEPError(f"format_version must be 0 or 1, got {format_version!r}")
     validate_gpumd_export(model)
     config = model.config
-    lines = [
-        f"nep4_charge2 {len(config.type_names)} " + " ".join(config.type_names),
-        f"cutoff {config.cutoff_radial:.17g} {config.cutoff_angular:.17g} "
-        + f"{MAX_NEIGHBORS} {MAX_NEIGHBORS}",
-        f"n_max {config.n_max_radial} {config.n_max_angular}",
-        f"basis_size {config.basis_size_radial} {config.basis_size_angular}",
-        "l_max " + " ".join(str(value) for value in config.l_max),
-        f"ANN {config.neuron} 0",
-    ]
-    for _, tensor, _ in _parameter_blocks(model):
-        values = tensor.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
-        lines.extend(f"{value.item():.17e}" for value in values)
-    text = "\n".join(lines) + "\n"
+    eref = model.nep.energy_reference.detach().to(device="cpu", dtype=torch.float64)
+    if format_version == 1:
+        from ..nep_format import format_v1_header_and_blocks
+
+        types = len(config.type_names)
+        param_lines: list[str] = []
+        q_lines: list[str] = []
+        for name, tensor, _ in _parameter_blocks(model):
+            t = tensor.detach().to(device="cpu", dtype=torch.float64)
+            if name == "q_scaler":
+                q_lines = [f"{v.item():.17e}" for v in t.reshape(-1)]
+                continue
+            if name in ("c_param_2", "c_param_3"):
+                # _parameter_blocks yields legacy (n+1, b+1, nt, nt); format_version 1
+                # uses channel-major (nt, nt, n+1, b+1).
+                t = t.permute(2, 3, 0, 1).contiguous()
+            param_lines.extend(f"{v.item():.17e}" for v in t.reshape(-1))
+        text = format_v1_header_and_blocks(
+            model_name="qnep2",
+            type_names=config.type_names,
+            cutoff_tokens=[
+                f"{config.cutoff_radial:.17g}",
+                f"{config.cutoff_angular:.17g}",
+                str(MAX_NEIGHBORS),
+                str(MAX_NEIGHBORS),
+            ],
+            n_max_radial=config.n_max_radial,
+            n_max_angular=config.n_max_angular,
+            basis_size_radial=config.basis_size_radial,
+            basis_size_angular=config.basis_size_angular,
+            l_max_tokens=[str(value) for value in config.l_max],
+            num_neurons=config.neuron,
+            energy_reference=[float(eref[i].item()) for i in range(types)],
+            zbl_line=None,
+            parameters_channel_major=param_lines,
+            q_scaler=q_lines,
+        )
+    else:
+        if torch.any(eref != 0.0):
+            if not torch.all(eref == eref[0]):
+                raise QNEPError(
+                    "legacy nep4_charge2 cannot encode distinct per-type energy_reference; "
+                    "pass format_version=1 to export_gpumd"
+                )
+        lines = [
+            f"nep4_charge2 {len(config.type_names)} " + " ".join(config.type_names),
+            f"cutoff {config.cutoff_radial:.17g} {config.cutoff_angular:.17g} "
+            + f"{MAX_NEIGHBORS} {MAX_NEIGHBORS}",
+            f"n_max {config.n_max_radial} {config.n_max_angular}",
+            f"basis_size {config.basis_size_radial} {config.basis_size_angular}",
+            "l_max " + " ".join(str(value) for value in config.l_max),
+            f"ANN {config.neuron} 0",
+        ]
+        for name, tensor, _ in _parameter_blocks(model):
+            values = tensor.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+            if name == "b1" and torch.any(eref != 0.0):
+                values = values - eref[0]
+            lines.extend(f"{value.item():.17e}" for value in values)
+        text = "\n".join(lines) + "\n"
     destination = Path(path)
     temporary: Path | None = None
     try:

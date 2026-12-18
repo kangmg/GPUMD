@@ -113,11 +113,15 @@ def _parse_frame_block(block, energy_key="energy"):
 
 
 def _split_frames(lines):
-    """Split an XYZ text into per-frame line blocks."""
+    """Split an XYZ text into per-frame line blocks (stray blank lines between
+    frames are skipped, as in :func:`index_xyz`)."""
     blocks = []
     i = 0
     n = len(lines)
     while i < n:
+        if not lines[i].strip():
+            i += 1
+            continue
         natoms = int(lines[i].strip())
         end = i + 2 + natoms
         blocks.append(lines[i:end])
@@ -199,6 +203,9 @@ def read_xyz(filename: str, energy_key: str = "energy") -> List[Dict]:
     return [_parse_frame_block(b, energy_key=energy_key) for b in blocks]
 
 
+MAX_FRAME_WEIGHT = 100.0       # upper bound of a frame's weight= (as in GPUMD)
+
+
 def _find_quoted(comment: str, key: str):
     """Return the content inside key="..." or None if absent.
 
@@ -222,7 +229,8 @@ def _find_scalar(comment: str, key: str):
 
     Matches ``key`` case-insensitively. Only returns a match when ``key=``
     is preceded by whitespace or start of string — prevents
-    ``atomization_energy=`` from matching ``energy=``.
+    ``atomization_energy=`` from matching ``energy=`` (and ``energy_weight=``
+    from matching ``weight=``). A quoted value (``key="1.5"``) is unquoted.
     """
     low = comment.lower()
     needle = key.lower() + "="
@@ -233,6 +241,9 @@ def _find_scalar(comment: str, key: str):
             return None
         if i == 0 or low[i - 1] in (" ", "\t"):
             i += len(needle)
+            if comment[i:i + 1] == '"':
+                j = comment.find('"', i + 1)
+                return comment[i + 1:j] if j >= 0 else comment[i + 1:]
             j = i
             while j < len(comment) and comment[j] not in (" ", "\t", '"'):
                 j += 1
@@ -272,6 +283,20 @@ def _parse_comment(comment: str, natoms: int, energy_key: str = "energy") -> Dic
     e_val = _find_scalar(comment, energy_key)
     if e_val is not None:
         frame["energy"] = float(e_val)
+
+    # per-frame weight of the training objective (default 1): the frame's
+    # energy, force and virial squared errors count w times
+    w_val = _find_scalar(comment, "weight")
+    if w_val is not None:
+        try:
+            w = float(w_val)
+        except ValueError:
+            raise ValueError(f"weight must be a number, got {w_val!r}; "
+                             "comment: " + comment[:160]) from None
+        if not 0.0 < w <= MAX_FRAME_WEIGHT:
+            raise ValueError(f"weight must be in (0, {MAX_FRAME_WEIGHT:g}], got {w_val}; "
+                             "comment: " + comment[:160])
+        frame["weight"] = w
 
     vir_str = _find_quoted(comment, "virial")
     if vir_str is not None:
@@ -330,7 +355,74 @@ def read_zbl_in(filename: str, num_types: int) -> List[List[float]]:
         if not (0.0 <= row[0] < row[1]):
             raise ValueError(f"{filename}: pair row {k + 1}: need "
                              f"0 <= rc_inner < rc_outer, got {row[0]} {row[1]}")
+        if not (ZBL_RC_OUTER_RANGE[0] <= row[1] <= ZBL_RC_OUTER_RANGE[1]):
+            raise ValueError(f"{filename}: pair row {k + 1}: rc_outer {row[1]} outside "
+                             f"[{ZBL_RC_OUTER_RANGE[0]}, {ZBL_RC_OUTER_RANGE[1]}] A")
     return table
+
+
+# Cutoff rules (checked for nep.in and for every NEPModel): angular cutoff
+# >= 3 A and <= radial cutoff (per species), radial cutoff <= 100 A, ZBL
+# outer cutoff within [1, 3] A (GPUMD's documented range; the universal
+# value and every zbl.in row), typewise ZBL factor >= 0.5 (given explicitly).
+# The ZBL term is
+# evaluated on the ANGULAR neighbor list, so the ZBL outer cutoff must not
+# exceed the smallest angular cutoff either (implied by the two limits, but
+# checked explicitly): pairs beyond that list would silently lose their ZBL.
+MIN_ANGULAR_CUTOFF = 3.0
+MAX_RADIAL_CUTOFF = 100.0
+ZBL_RC_OUTER_RANGE = (1.0, 3.0)
+MIN_TYPEWISE_ZBL_FACTOR = 0.5
+
+
+def validate_cutoffs(config, where="nep.in"):
+    """Raise ValueError when the cutoffs of ``config`` break the rules above."""
+    rr = config.get("cutoff_radial_per_type") or [config["cutoff_radial"]]
+    ra = config.get("cutoff_angular_per_type") or [config["cutoff_angular"]]
+    names = config.get("type_names") or [""] * len(rr)
+    for t, (r, a) in enumerate(zip(rr, ra)):
+        tag = f" ({names[t]})" if len(rr) > 1 and t < len(names) else ""
+        if a < MIN_ANGULAR_CUTOFF:
+            raise ValueError(f"{where}: angular cutoff{tag} {a} A is below the minimum "
+                             f"{MIN_ANGULAR_CUTOFF} A")
+        if r < a:
+            raise ValueError(f"{where}: radial cutoff{tag} {r} A is smaller than the "
+                             f"angular cutoff {a} A")
+        if r > MAX_RADIAL_CUTOFF:
+            raise ValueError(f"{where}: radial cutoff{tag} {r} A exceeds {MAX_RADIAL_CUTOFF} A")
+    zbl = config.get("zbl")
+    if zbl is None:
+        return
+    tw = config.get("typewise_cutoff_zbl_factor")
+    if tw is not None and tw < MIN_TYPEWISE_ZBL_FACTOR:
+        raise ValueError(f"{where}: use_typewise_cutoff_zbl factor {tw} is below "
+                         f"{MIN_TYPEWISE_ZBL_FACTOR}")
+    rows = config.get("zbl_flexible")
+    outer = max(row[1] for row in rows) if rows else float(zbl)
+    lo, hi = ZBL_RC_OUTER_RANGE
+    if not (lo <= outer <= hi):
+        raise ValueError(f"{where}: ZBL outer cutoff {outer} A outside [{lo}, {hi}] A")
+    min_ang = min(ra)
+    if outer > min_ang:
+        raise ValueError(f"{where}: ZBL outer cutoff {outer} A exceeds the smallest angular "
+                         f"cutoff {min_ang} A — ZBL pairs are taken from the angular "
+                         f"neighbor list, so pairs beyond it would be lost")
+
+
+# Every keyword nep.in may contain. Anything else — a typo, or a GPUMD-only
+# keyword such as lambda_1 / population / generation — is an error: a keyword
+# that is silently dropped would leave its setting at the default unnoticed.
+NEP_IN_KEYWORDS = (
+    "type", "version", "model", "zbl", "use_typewise_cutoff_zbl", "cutoff",
+    "n_max", "basis_size", "l_max", "neuron", "lambda_e", "lambda_f",
+    "lambda_v", "weight_decay", "batch", "epoch", "lr", "scheduler_patience",
+    "early_stop", "early_stop_patience", "scheduler_factor", "stop_lr",
+    "lr_scheduler", "max_grad_norm", "stage2", "start_stage2", "stage2_lr",
+    "stage2_lambda_e", "stage2_lambda_f", "stage2_lambda_v",
+    "stage2_scheduler_patience", "stage2_scheduler_factor",
+    "charge_mode", "lambda_q", "reciprocal_cutoff_factor",
+    "sqrt_epsilon_inf", "seed",
+)
 
 
 def parse_nep_in(filename: str) -> Dict:
@@ -349,13 +441,17 @@ def parse_nep_in(filename: str) -> Dict:
     params = {}
 
     with open(filename) as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             line = line.split("#")[0].strip()
             if not line:
                 continue
 
             parts = line.split()
             key = parts[0].lower()
+            if key not in NEP_IN_KEYWORDS:
+                raise ValueError(
+                    f"{filename}, line {lineno}: unknown keyword {parts[0]!r}. nep.in takes "
+                    f"only these keywords: {', '.join(NEP_IN_KEYWORDS)}")
 
             if key == "type":
                 params["num_types"] = int(parts[1])
@@ -368,6 +464,27 @@ def parse_nep_in(filename: str) -> Dict:
                         f"nep.in version {v} is not supported — torchnep "
                         f"only implements NEP4 (set 'version 4').")
                 params["version"] = v
+            elif key == "model":
+                if len(parts) != 2:
+                    raise ValueError("nep.in: 'model' takes one value (e.g. 'model nep' or 'model qnep2')")
+                m = parts[1].lower()
+                if m not in ("nep", "qnep1", "qnep2", "qnep3"):
+                    raise ValueError(
+                        f"nep.in model {parts[1]!r} is not supported — expected 'nep' or 'qnep2'")
+                params["model"] = m
+            elif key == "charge_mode":
+                cm = int(parts[1])
+                if cm not in (0, 1, 2, 3):
+                    raise ValueError(f"nep.in charge_mode must be 0, 1, 2, or 3, got {cm}")
+                params["charge_mode"] = cm
+            elif key == "lambda_q":
+                params["lambda_q"] = float(parts[1])
+            elif key == "reciprocal_cutoff_factor":
+                params["reciprocal_cutoff_factor"] = float(parts[1])
+            elif key == "sqrt_epsilon_inf":
+                params["sqrt_epsilon_inf"] = float(parts[1])
+            elif key == "seed":
+                params["seed"] = int(parts[1])
             elif key == "zbl":
                 # "zbl <cutoff>"  -> universal ZBL with that outer cutoff;
                 # "zbl <file>"    -> flexible ZBL: per-element-pair cutoffs
@@ -382,6 +499,9 @@ def parse_nep_in(filename: str) -> Dict:
                             os.path.dirname(os.path.abspath(filename)), zbl_path)
                     params["zbl_file"] = zbl_path
             elif key == "use_typewise_cutoff_zbl":
+                if len(parts) < 2:
+                    raise ValueError("nep.in: use_typewise_cutoff_zbl needs the factor "
+                                     "(e.g. 'use_typewise_cutoff_zbl 0.7')")
                 params["typewise_cutoff_zbl_factor"] = float(parts[1])
             elif key == "cutoff":
                 # "cutoff rR rA"                      -> one pair of cutoffs;
@@ -407,11 +527,7 @@ def parse_nep_in(filename: str) -> Dict:
                     params["cutoff_angular_per_type"] = ra
                     params["cutoff_radial"] = max(rr)
                     params["cutoff_angular"] = max(ra)
-                for t in range(len(vals) // 2):
-                    if not 0.0 < vals[2 * t + 1] <= vals[2 * t]:
-                        raise ValueError(
-                            f"nep.in: cutoff pair {t + 1}: need 0 < angular "
-                            f"({vals[2 * t + 1]}) <= radial ({vals[2 * t]})")
+
             elif key == "n_max":
                 params["n_max_radial"] = int(parts[1])
                 params["n_max_angular"] = int(parts[2])
@@ -432,12 +548,6 @@ def parse_nep_in(filename: str) -> Dict:
                 params["weight_decay"] = float(parts[1])
             elif key == "batch":
                 params["batch_size"] = int(parts[1])
-            elif key == "save_potential":
-                params["save_interval"] = int(parts[1])
-                if len(parts) > 2:
-                    params["save_start"] = int(parts[2])
-                if len(parts) > 3:
-                    params["save_count"] = int(parts[3])
             # --- torchnep training parameters ---
             elif key == "epoch":
                 params["num_epochs"] = int(parts[1])
@@ -478,6 +588,16 @@ def parse_nep_in(filename: str) -> Dict:
                 params["stage2_scheduler_patience"] = int(parts[1])
             elif key == "stage2_scheduler_factor":
                 params["stage2_scheduler_factor"] = float(parts[1])
+
+    if "model" in params:
+        model_cm = {"nep": 0, "qnep1": 1, "qnep2": 2, "qnep3": 3}[params["model"]]
+        if "charge_mode" in params and params["charge_mode"] != model_cm:
+            raise ValueError(
+                f"nep.in: conflicting 'model {params['model']}' and "
+                f"'charge_mode {params['charge_mode']}'")
+        params["charge_mode"] = model_cm
+    elif "charge_mode" in params:
+        params["model"] = {0: "nep", 1: "qnep1", 2: "qnep2", 3: "qnep3"}[params["charge_mode"]]
 
     if "zbl_file" in params:
         if "num_types" not in params:
@@ -532,6 +652,7 @@ def parse_nep_in(filename: str) -> Dict:
     # safely ignore it). Leading underscore so it can't collide with nep.in
     # tokens.
     params["_explicit"] = explicit
+    validate_cutoffs(params, where=os.path.basename(filename))
     return params
 
 

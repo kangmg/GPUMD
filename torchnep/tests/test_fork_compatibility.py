@@ -32,7 +32,7 @@ def test_existing_early_stop_inputs(
 def test_legacy_patience_stops_training(tmp_path: Path) -> None:
     config_path = tmp_path / "nep.in"
     config_path.write_text(
-        "type 1 H\ncutoff 3 2\nn_max 1 1\nbasis_size 1 1\n"
+        "type 1 H\ncutoff 4 3\nn_max 1 1\nbasis_size 1 1\n"
         "l_max 1 0 0\nneuron 4\nepoch 20\nbatch 1\nlr 0\n"
         "lambda_e 0\nlambda_f 1\nlambda_v 0\nearly_stop_patience 2\n"
     )

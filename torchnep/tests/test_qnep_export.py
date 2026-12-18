@@ -106,10 +106,9 @@ def test_unsupported_export_preserves_existing_file(
     # Given an existing artifact and a nonrepresentable model.
     destination = tmp_path / "nep.txt"
     destination.write_text("previous artifact\n")
-    model = QNEPModel(config)
-
-    # When native export rejects the model.
-    with pytest.raises(QNEPError):
+    # When construction or native export rejects the model.
+    with pytest.raises((QNEPError, ValueError)):
+        model = QNEPModel(config)
         model.export_nep(destination)
 
     # Then the existing artifact is untouched and no temporary file remains.

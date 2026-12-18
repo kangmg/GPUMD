@@ -16,8 +16,6 @@
 selection on the validation loss, GPUMD-style *_test.out outputs, and
 split preservation across resume (the checkpoint's seed wins).
 """
-import os
-
 import numpy as np
 import pytest
 import torch
@@ -463,3 +461,94 @@ def test_stratified_split_and_export(tmp_path):
     assert [f["natoms"] for f in got_va] == [frames[i]["natoms"] for i in vaf]
     assert np.allclose([f["energy"] for f in got_va],
                        [frames[i]["energy"] for i in vaf])
+
+
+def test_final_predict_uses_nep_best(tmp_path):
+    """The end-of-training *_train.out files are the predictions of
+    nep_best.txt (the model people use), not of the last epoch. Set up
+    deterministically: a finished run is resumed (no epochs left, so the loop
+    is skipped) after its nep_best.txt has been replaced by another run's
+    model; the predict written on that resume must be the planted model's."""
+    import shutil
+    from torchnep.nep import NEPCalculator
+    nepin, xyz = _write_run_files(tmp_path, n_frames=12, epochs=3)
+    out_a, out_b = tmp_path / "a", tmp_path / "b"
+    _train(nepin, xyz, out_a, run_seed=1, valid_ratio=0.25, checkpoint_interval=1)
+    _train(nepin, xyz, out_b, run_seed=7, valid_ratio=0.25)
+    assert (out_a / "nep_best.txt").read_text() != (out_b / "nep_best.txt").read_text()
+    shutil.copy(out_b / "nep_best.txt", out_a / "nep_best.txt")
+    _train(nepin, xyz, out_a, run_seed=1, valid_ratio=0.25, restart=True)   # resume: 0 epochs
+
+    frames = read_xyz(xyz)
+    train_idx, _ = _expected_split(len(frames), 1, 0.25)
+    e_out = np.loadtxt(out_a / "energy_train.out")[:, 0]        # E/atom of the resume's predict
+
+    def energies(path):
+        calc = NEPCalculator(str(path), dtype=torch.float64)
+        return np.array([float(calc.compute(list(frames[i]["species"]),
+                                            np.asarray(frames[i]["positions"]),
+                                            np.asarray(frames[i]["cell"]))["energy"].sum())
+                         / len(frames[i]["species"]) for i in train_idx])
+    assert np.allclose(e_out, energies(out_b / "nep_best.txt"), atol=1e-6)   # the planted model
+    assert np.abs(e_out - energies(out_a / "nep_final.txt")).max() > 1e-4     # not run A's own
+
+
+def _table_rmse(log_text, title):
+    """E/F/V RMSE of the metrics table printed under ``title`` at the end of training."""
+    lines = log_text.splitlines()
+    i = max(k for k, l in enumerate(lines) if l.strip() == title)
+    out = {}
+    for l in lines[i + 1:i + 7]:
+        for key, label in (("E", "Energy"), ("F", "Force"), ("V", "Virial")):
+            if l.strip().startswith(label):
+                out[key] = float(l.split(")")[1].split()[0])
+    return out
+
+
+def _file_rmse(out, split):
+    e = np.loadtxt(out / f"energy_{split}.out")
+    f = np.loadtxt(out / f"force_{split}.out")
+    v = np.loadtxt(out / f"virial_{split}.out")
+    v = v[v[:, 6] > -1e5]
+    return {"E": np.sqrt(np.mean((e[:, 0] - e[:, 1]) ** 2)),
+            "F": np.sqrt(np.mean((f[:, :3] - f[:, 3:6]) ** 2)),
+            "V": np.sqrt(np.mean((v[:, :6] - v[:, 6:12]) ** 2))}
+
+
+def test_final_predict_prints_metrics(tmp_path):
+    """The end-of-training prediction prints (and logs) the predict_dataset-style
+    E/F/V RMSE / MAE table for the training and the validation set, and the numbers
+    match the written *_train.out / *_test.out files."""
+    nepin, xyz = _write_run_files(tmp_path, n_frames=16, epochs=2)
+    out = tmp_path / "out"
+    _train(nepin, xyz, out, valid_ratio=0.25, run_seed=3)
+    log = (out / "output.log").read_text()
+    for title, split in (("Training set", "train"), ("Validation set", "test")):
+        table = _table_rmse(log, title)
+        ref = _file_rmse(out, split)
+        assert set(table) == {"E", "F", "V"}, (title, table)
+        for k in table:
+            assert abs(table[k] - ref[k]) <= 1e-6 + 1e-5 * ref[k], (title, k, table[k], ref[k])
+
+
+def test_metric_accumulators_follow_the_device():
+    """The per-epoch metric sums live on the device: float64 wherever it exists,
+    float32 on MPS, which has no float64 (training there used to crash on it)."""
+    from torchnep.train import _metric_dtype
+    assert _metric_dtype(torch.device("cpu")) == torch.float64
+    assert _metric_dtype(torch.device("mps")) == torch.float32
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs Apple MPS")
+def test_trains_on_mps(tmp_path):
+    """A short float32 run on MPS end to end: epochs, final prediction and its
+    metrics table (the table must agree with the prediction files it summarises)."""
+    nepin, xyz = _write_run_files(tmp_path, n_frames=20, epochs=2)
+    out = tmp_path / "mps"
+    _train(nepin, xyz, out, device="mps", precision="float32")
+    log = (out / "output.log").read_text()
+    assert "Backend  : MPS" in log
+    assert _loss_out_epochs(out) == 2
+    table, ref = _table_rmse(log, "Training set"), _file_rmse(out, "train")
+    for k in table:
+        assert np.isfinite(table[k]) and abs(table[k] - ref[k]) <= 1e-4 + 1e-3 * ref[k], (k, table[k], ref[k])

@@ -149,8 +149,9 @@ class CompiledAutogradForce:
     def __init__(self, model, backend: str = "inductor"):
         """``backend`` is handed to ``torch.compile`` for the traced graph.
         The trainer uses the default Inductor pipeline; ``"eager"`` runs the
-        same make_fx graph without code generation, so the traced source
-        can be tested on CPU-only hosts."""
+        same make_fx graph through dynamo without code generation, and
+        ``"fx"`` runs the traced GraphModule as is (no torch.compile at
+        all) — both let the traced source be tested on CPU-only hosts."""
         apply_compile_patches()
         self.model = model
         self.backend = backend
@@ -285,13 +286,16 @@ class CompiledAutogradForce:
             return
         # Trace a plain closure — make_fx on the bound method would count
         # ``self`` as an input.
-        fn = lambda *a: self._raw(*a)
+        def fn(*a):
+            return self._raw(*a)
         gm = make_fx(fn, tracing_mode="symbolic",
                      _allow_non_fake_inputs=True)(*self._prime_args(args))
         strip_detach(gm)
         if self.backend == "inductor":
             self._compiled = torch.compile(gm, dynamic=True,
                                            options=inductor_options())
+        elif self.backend == "fx":
+            self._compiled = gm
         else:
             self._compiled = torch.compile(gm, dynamic=True,
                                            backend=self.backend)

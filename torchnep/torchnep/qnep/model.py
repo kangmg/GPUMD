@@ -128,7 +128,9 @@ class QNEPModel(nn.Module):
                 raw_charges = raw_charges.index_put(
                     (mask,), hidden @ self.charge_weights[species]
                 )
-            short_range = (energies - self.nep.b1).sum()
+            short_range = (
+                energies - self.nep.b1 + self.nep.energy_reference[structure.atom_types]
+            ).sum()
             charges = raw_charges - raw_charges.mean()
             electrostatic = reciprocal_energy(
                 connected,
@@ -144,8 +146,8 @@ class QNEPModel(nn.Module):
             total, short_range, electrostatic, raw_charges, charges, forces
         )
 
-    def export_nep(self, path: str | Path) -> None:
-        """Write this model as native nep4_charge2, replacing the file atomically."""
+    def export_nep(self, path: str | Path, *, format_version: int = 0) -> None:
+        """Write this model as native qNEP2 (legacy nep4_charge2 or format_version 1)."""
         from .gpumd_export import export_gpumd
 
-        export_gpumd(self, path)
+        export_gpumd(self, path, format_version=format_version)

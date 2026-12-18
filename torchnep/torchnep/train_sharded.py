@@ -30,6 +30,7 @@ Single-rank (N=1) runs but offers nothing over ``train_nep`` in that case.
 """
 
 import os
+import sys
 import atexit
 import time
 import warnings
@@ -46,8 +47,21 @@ from .data import (read_xyz, parse_nep_in, valid_split_indices,
                    stratified_split_indices)
 from . import ops
 from . import __version__
-from .predict import predict_from_store_sharded
-from .model import slim_model
+from .predict import predict_from_store_sharded, _dist_timeout
+from ._runtime import ensure_triton_runtime
+from .model import slim_model, slim_config
+from .train import (
+    _BANNER, _AUTHOR, _metric_dtype,
+    _backend_info, StreamDataStore, iter_collated,
+    format_config_summary,
+    preprocess_structures, compute_max_neighbors,
+    choose_neighbor_mode, NEIGHBOR_MODES, _fmt_gb,
+    _save_checkpoint, _load_checkpoint,
+    _trim_loss_log, _accumulate_true_loss_sums, _loss_from_sums, _b1_shifted,
+    _make_optimizer, _make_lr_scheduler, _scheduler_step,
+    _compile_check, _quiet_compile_logs, _maybe_enable_tf32,
+    _clean_warning_format, _default_alloc_conf, _VIRIAL_6,
+)
 
 
 _PG_ATEXIT_DONE = False
@@ -68,6 +82,14 @@ def _register_pg_atexit():
 
     def _cleanup():
         if dist.is_available() and dist.is_initialized():
+            if getattr(sys, "last_value", None) is not None:
+                # uncaught error: the other ranks wait in another collective, and under NCCL
+                # both the barrier and destroy_process_group block; abort, torchrun stops the rest
+                try:
+                    dist.distributed_c10d._abort_process_group()
+                except Exception:
+                    pass
+                return
             # Rendezvous before tearing down: rank 0 hosts the TCPStore, and
             # if it exits first the other ranks' NCCL heartbeat monitors spam
             # "failed to recv" warnings while polling the dead store.
@@ -141,19 +163,6 @@ class _NEPDDPShim(nn.Module):
         return self._compute_cached(
             batch, need_forces=need_forces, need_virial=need_virial,
             backend=backend)
-
-from .train import (
-    _BANNER, _AUTHOR,
-    _backend_info, StreamDataStore, iter_collated,
-    format_config_summary,
-    preprocess_structures, compute_max_neighbors,
-    choose_neighbor_mode, NEIGHBOR_MODES, _fmt_gb,
-    _save_checkpoint, _load_checkpoint,
-    _trim_loss_log, _accumulate_true_loss_sums,
-    _make_optimizer, _make_lr_scheduler, _scheduler_step,
-    _compile_check, _quiet_compile_logs, _maybe_enable_tf32,
-    _clean_warning_format, _default_alloc_conf, _VIRIAL_6,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -324,12 +333,9 @@ def train_nep_sharded(
         # heterogeneous rank->GPU mappings). gloo ignores device_id.
         # Collective timeout: rank 0 alone writes the end-of-training
         # prediction files (minutes for a multi-million-frame set) while the
-        # other ranks already wait in the next collective; the default
-        # 10 min would abort them. Override with TORCHNEP_DIST_TIMEOUT_MIN.
-        from datetime import timedelta
-        _to = timedelta(minutes=float(os.environ.get(
-            "TORCHNEP_DIST_TIMEOUT_MIN", 180)))
-        dist.init_process_group(backend=ddp_backend, timeout=_to,
+        # other ranks already wait in the next collective; torch's default
+        # 10 min would abort them. See _dist_timeout().
+        dist.init_process_group(backend=ddp_backend, timeout=_dist_timeout(),
                                 device_id=dev if cuda_available else None)
         # Tear the group down once, at process exit — NOT at the end of this
         # function. That lets a single script call train_nep_sharded() more than
@@ -418,12 +424,18 @@ def train_nep_sharded(
         _log(line)
     _log(f"Precision: {precision}")
     _maybe_enable_tf32(dev, dtype, _log)   # sets the flag on every rank
+    ensure_triton_runtime(dev, _log)       # every rank; the message only on rank 0
     _log(f"Mode     : data-sharded DDP ({world_size} ranks, "
          f"each holds 1/{world_size} of structures)")
     _log("")
 
     # ---- Config (all hyperparameters from nep.in) -----------------------
     orig_config = parse_nep_in(config_file)
+    if orig_config.get("charge_mode", 0) != 0:
+        raise ValueError(
+            f"nep.in requests charge model ({orig_config.get('model')!r}); "
+            "use torchnep.qnep for qNEP mode 2 training instead of train_nep_sharded."
+        )
     if is_main:
         for line in format_config_summary(orig_config):
             _log(line)
@@ -560,9 +572,7 @@ def train_nep_sharded(
                        if t not in keep]
             if removed:
                 _slim_keep = keep
-                config = dict(orig_config)
-                config["type_names"] = keep
-                config["num_types"] = len(keep)
+                config = slim_config(orig_config, keep)
                 _log(f"  slim_types: {orig_config['type_names']} -> {keep} "
                      f"(removing: {removed})")
             else:
@@ -661,9 +671,7 @@ def train_nep_sharded(
         removed = [t for t in orig_config["type_names"] if t not in keep]
         if removed:
             _slim_keep = keep
-            config = dict(orig_config)
-            config["type_names"] = keep
-            config["num_types"] = len(keep)
+            config = slim_config(orig_config, keep)
             _log(f"  slim_types: {orig_config['type_names']} -> {keep} "
                  f"(removing: {removed})")
         else:
@@ -867,12 +875,13 @@ def train_nep_sharded(
         _log(f"  {sum(p.numel() for p in model.parameters())} parameters, "
              f"dim={model.dim}, b1={model.b1.item():.4f}")
     else:
-        # mean_epa: weighted average across all ranks
+        # mean_epa: frame-weighted average across all ranks
         local_epa_sum = sum(
-            data_store.energy[i] / data_store.natoms[i]
+            data_store.weight[i] * (data_store.energy[i] / data_store.natoms[i])
             for i in range(data_store.n) if data_store.has_energy_flag[i]
         )
-        local_n_e = float(data_store.n_energy)
+        local_n_e = float(sum(data_store.weight[i] for i in range(data_store.n)
+                              if data_store.has_energy_flag[i]))
         epa_t = torch.tensor([local_epa_sum, local_n_e], device=dev, dtype=torch.float64)
         dist.all_reduce(epa_t)
         mean_epa = float(epa_t[0] / epa_t[1]) if epa_t[1] > 0 else 0.0
@@ -1003,9 +1012,6 @@ def train_nep_sharded(
     lr_scheduler = _make_lr_scheduler(
         optimizer, lr_scheduler_mode, scheduler_factor,
         scheduler_patience, stop_lr)
-
-    def _loss_fn(pred, ref):
-        return torch.mean((pred - ref) ** 2)
 
     swa_model = None
     stage2_scheduler = None
@@ -1159,9 +1165,13 @@ def train_nep_sharded(
                    and getattr(optimizer, "_step_supports_amp_scaling",
                                False))
 
+    # Exact b1 shift of the last epoch's frozen-weight evaluation (no
+    # validation set only), for nep_final; None when that epoch was not evaluated.
+    final_b1_delta = None
     try:
         for epoch in range(start_epoch, num_epochs + 1):
             t_epoch = time.time()
+            final_b1_delta = None
             model.train()
 
             # Per-epoch local frame shuffle. Each rank independently
@@ -1176,7 +1186,7 @@ def train_nep_sharded(
             # Device-side accumulators, fetched (and all-reduced) once per
             # epoch — see train_nep. Layout:
             # [sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v, resid]
-            acc = torch.zeros(8, dtype=torch.float64, device=dev)
+            acc = torch.zeros(12, dtype=_metric_dtype(dev), device=dev)
             max_gn_t = torch.zeros((), dtype=dtype, device=dev)
             n_bad_t = torch.zeros((), dtype=dtype, device=dev)
 
@@ -1312,20 +1322,31 @@ def train_nep_sharded(
                 ws = float(world_size)
 
                 loss = torch.tensor(0.0, dtype=dtype, device=dev)
+                # Frame weights as in train_nep: squared errors count w
+                # times over the same label counts cg; m_* stay unweighted
+                # (reported RMSEs), m_w* feed the objective.
                 m_le = m_resid = m_lf = m_lv = m_ls = None
+                m_we = m_wle = m_wlf = m_wlv = None
+                fw = batch["weight"]
 
                 if batch["has_e"]:
                     de = (e_pa_pred - e_pa_ref) * emf
-                    loss = loss + cur_pref_e * (de ** 2).sum() * ws / cg[0]
+                    ew = fw * emf
+                    m_wle = (ew * de ** 2).sum()
+                    loss = loss + cur_pref_e * m_wle * ws / cg[0]
                     m_le = (de ** 2).sum()           # global SSE
-                    # Signed residual for the analytical b1 update (folded into
-                    # this pass; all-reduced below with the other metrics).
-                    m_resid = de.sum()
+                    # Weighted residual for the analytical b1 update (folded
+                    # into this pass; all-reduced below with the other metrics).
+                    m_resid = (ew * de).sum()
+                    m_we = ew.sum()
 
                 if fmf is not None and batch["has_f"]:
                     df = (result["forces"] - batch["forces"]) * fmf
+                    aw = fw[batch["struct_idx"]].unsqueeze(-1) * fmf
+                    s_wf = (aw * df ** 2).sum()
                     # 3 components per atom -> divide by (3 * n_f_g)
-                    loss = loss + cur_pref_f * (df ** 2).sum() * ws / (3.0 * cg[1])
+                    loss = loss + cur_pref_f * s_wf * ws / (3.0 * cg[1])
+                    m_wlf = s_wf / 3.0
                     m_lf = (df ** 2).sum() / 3.0
 
                 if (vmf is not None and batch["has_v"] and "virial" in result
@@ -1344,8 +1365,11 @@ def train_nep_sharded(
                     v_pred_pa = _v_pred_pa(result)
                     v_ref_pa = batch["virial"][:, _VIRIAL_6] / na
                     dv = (v_pred_pa - v_ref_pa) * vmf
+                    vw = fw.unsqueeze(-1) * vmf
+                    s_wv = (vw * dv ** 2).sum()
                     # 6 components per frame -> divide by (6 * n_v_g)
-                    loss = loss + cur_pref_v * (dv ** 2).sum() * ws / (6.0 * cg[2])
+                    loss = loss + cur_pref_v * s_wv * ws / (6.0 * cg[2])
+                    m_wlv = s_wv / 6.0
                     m_lv = (dv ** 2).sum() / 6.0
                     # Stress (eV/A**3) = virial_total / V. Sign cancels in MSE.
                     # clamp: masked-out frames may carry volume 0 — their
@@ -1372,7 +1396,9 @@ def train_nep_sharded(
                     # lock-step hazard); the async flag keeps every rank
                     # stepping, so collectives always stay aligned.
                     bad = (~torch.isfinite(gn_t)).to(dtype)
-                    optimizer.found_inf = bad
+                    # fused Adam takes a float32 flag whatever the parameter
+                    # dtype (a float64 one fails in every float64 run)
+                    optimizer.found_inf = bad.to(torch.float32)
                     optimizer.step()
                     n_bad_t += bad
                     ok_f = (1.0 - bad).to(torch.float64)
@@ -1380,6 +1406,7 @@ def train_nep_sharded(
                     gn = float(gn_t)
                     if not np.isfinite(gn):
                         optimizer.zero_grad(set_to_none=True)
+                        n_bad_t += 1
                         continue
                     optimizer.step()
                     ok_f = 1.0
@@ -1388,19 +1415,23 @@ def train_nep_sharded(
                         and epoch >= swa_start):
                     swa_model.update_parameters(raw_model)
 
-                zero64 = acc.new_zeros(())
+                zero_acc = acc.new_zeros(())
                 acc += ok_f * torch.stack([
-                    m_le.double() if m_le is not None else zero64,
-                    m_lf.double() if m_lf is not None else zero64,
-                    m_lv.double() if m_lv is not None else zero64,
-                    m_ls.double() if m_ls is not None else zero64,
-                    (batch["energy_mask"].sum().double()
-                     if m_le is not None else zero64),
-                    (batch["force_mask"].sum().double()
-                     if m_lf is not None else zero64),
-                    (batch["virial_mask"].sum().double()
-                     if m_lv is not None else zero64),
-                    m_resid.double() if m_resid is not None else zero64,
+                    m_le.to(acc.dtype) if m_le is not None else zero_acc,
+                    m_lf.to(acc.dtype) if m_lf is not None else zero_acc,
+                    m_lv.to(acc.dtype) if m_lv is not None else zero_acc,
+                    m_ls.to(acc.dtype) if m_ls is not None else zero_acc,
+                    (batch["energy_mask"].sum().to(acc.dtype)
+                     if m_le is not None else zero_acc),
+                    (batch["force_mask"].sum().to(acc.dtype)
+                     if m_lf is not None else zero_acc),
+                    (batch["virial_mask"].sum().to(acc.dtype)
+                     if m_lv is not None else zero_acc),
+                    m_resid.to(acc.dtype) if m_resid is not None else zero_acc,
+                    m_we.to(acc.dtype) if m_we is not None else zero_acc,
+                    m_wle.to(acc.dtype) if m_wle is not None else zero_acc,
+                    m_wlf.to(acc.dtype) if m_wlf is not None else zero_acc,
+                    m_wlv.to(acc.dtype) if m_wlv is not None else zero_acc,
                 ])
                 max_gn_t = torch.maximum(
                     max_gn_t, torch.nan_to_num(gn_t, 0.0, 0.0, 0.0))
@@ -1412,19 +1443,20 @@ def train_nep_sharded(
             dist.all_reduce(n_bad_t, op=dist.ReduceOp.MAX)
             (sum_le, sum_lf, sum_lv, sum_ls,
              sum_e_structs, sum_f_atoms, sum_v_structs,
-             sum_e_resid) = acc.tolist()
+             sum_e_resid, sum_w_e, wsum_le, wsum_lf, wsum_lv) = acc.tolist()
             max_gn = float(max_gn_t)
             if is_main and int(n_bad_t):
                 _log(f"  warning: {int(n_bad_t)} step(s) skipped this epoch "
                      f"(non-finite gradient norm)")
 
             # Analytical b1 (GPUMD-style), folded into the training pass and
-            # all-reduced above — identical on every rank. Updated before the
+            # all-reduced above — identical on every rank; the frame-weighted
+            # mean residual Σ w·r / Σ w (see train_nep). Updated before the
             # best-model eval / nep_best save so weights and offset stay
             # consistent. b1 is not gradient-trained (optimizer-excluded).
-            if sum_e_structs > 0:
+            if sum_w_e > 0:
                 with torch.no_grad():
-                    raw_model.b1.add_(sum_e_resid / sum_e_structs)
+                    raw_model.b1.add_(sum_e_resid / sum_w_e)
 
             # Per-sample (not per-batch) averaging so avg_loss is self-
             # consistent with rmse_{e,f,v}: avg_loss == \Sigma pref_X * MSE_X
@@ -1434,8 +1466,12 @@ def train_nep_sharded(
             mse_f = sum_lf / max(sum_f_atoms, 1) if sum_lf > 0 else 0.0
             mse_v = sum_lv / max(sum_v_structs, 1) if sum_lv > 0 else 0.0
             mse_s = sum_ls / max(sum_v_structs, 1) if sum_ls > 0 else 0.0
-            avg_loss = (cur_pref_e * mse_e + cur_pref_f * mse_f
-                        + cur_pref_v * mse_v)
+            # the objective is frame-weighted, the RMSEs are not
+            wmse_e = wsum_le / max(sum_e_structs, 1)
+            wmse_f = wsum_lf / max(sum_f_atoms, 1) if wsum_lf > 0 else 0.0
+            wmse_v = wsum_lv / max(sum_v_structs, 1) if wsum_lv > 0 else 0.0
+            avg_loss = (cur_pref_e * wmse_e + cur_pref_f * wmse_f
+                        + cur_pref_v * wmse_v)
             rmse_e = np.sqrt(mse_e)                           # eV/atom
             rmse_f = np.sqrt(mse_f)                           # eV/A
             rmse_v = np.sqrt(mse_v)                           # eV/atom
@@ -1458,18 +1494,9 @@ def train_nep_sharded(
                 v_sums_t = torch.tensor(v_sums, device=dev,
                                         dtype=torch.float64)
                 dist.all_reduce(v_sums_t)
-                (v_le, v_lf, v_lv, v_ls,
-                 v_ne, v_nf, v_nv, _) = v_sums_t.tolist()
-                v_mse_e = v_le / max(v_ne, 1.0)
-                v_mse_f = v_lf / max(v_nf, 1.0)
-                v_mse_v = v_lv / max(v_nv, 1.0)
-                v_mse_s = v_ls / max(v_nv, 1.0)
-                valid_loss = (cur_pref_e * v_mse_e + cur_pref_f * v_mse_f
-                              + cur_pref_v * v_mse_v)
-                v_rmse_e = np.sqrt(v_mse_e)
-                v_rmse_f = np.sqrt(v_mse_f)
-                v_rmse_v = np.sqrt(v_mse_v)
-                v_rmse_s = np.sqrt(v_mse_s) * EV_PER_A3_TO_GPa
+                (valid_loss, _, v_rmse_e, v_rmse_f, v_rmse_v,
+                 v_rmse_s) = _loss_from_sums(v_sums_t.tolist(), cur_pref_e,
+                                             cur_pref_f, cur_pref_v)
             dt = time.time() - t_epoch
 
             # With a validation set, the validation loss IS the run's loss:
@@ -1573,22 +1600,18 @@ def train_nep_sharded(
                 sums_t = torch.tensor(local_sums, device=dev,
                                       dtype=torch.float64)
                 dist.all_reduce(sums_t)
-                (s_le, s_lf, s_lv, _s_ls,
-                 n_e, n_f, n_v, s_e_resid) = sums_t.tolist()
-                # Exact optimal b1 for these frozen weights, from the global
-                # (all-reduced) residual — identical on every rank.
-                delta = s_e_resid / n_e if n_e > 0 else 0.0
-                if n_e > 0:
-                    with torch.no_grad():
-                        raw_model.b1.add_(delta)
-                mse_e = max(0.0, s_le / max(n_e, 1.0) - delta * delta)
-                t_loss = (cur_pref_e * mse_e
-                          + cur_pref_f * s_lf / max(n_f, 1.0)
-                          + cur_pref_v * s_lv / max(n_v, 1.0))
+                # Exact optimal b1 shift for these frozen weights, from the
+                # global (all-reduced) residual — identical on every rank.
+                # Applied only to the saved model, never to the training
+                # state (see _evaluate_true_loss in train.py).
+                t_loss, delta = _loss_from_sums(sums_t.tolist(), cur_pref_e, cur_pref_f,
+                                                cur_pref_v, solve_b1=True)[:2]
+                final_b1_delta = delta
                 if t_loss < best_true_loss:
                     best_true_loss = t_loss
                     if is_main:
-                        _save_best()
+                        with _b1_shifted(raw_model, delta):
+                            _save_best()
 
             if is_main and (epoch % checkpoint_interval == 0
                             or epoch == num_epochs or stop_now):
@@ -1637,13 +1660,24 @@ def train_nep_sharded(
         if is_main and loss_log is not None:
             loss_log.close()
 
-    # b1 is already exact for the final weights: the final epoch always runs
-    # the best-model eval, which solves and sets the optimal b1 (all ranks).
-    # Recomputing here would desync nep_final's offset from the value the
-    # best comparison used and could make nep_final beat nep_best.
+    # nep_final: without a validation set, saved with the exact b1 of the
+    # final epoch's best-model eval (the value that comparison used, so
+    # nep_final cannot beat nep_best); a run that ended without that eval
+    # (resumed with no epochs left, or stopped early before the evaluated
+    # last third) solves it here from the same all-reduced pass. See train_nep.
+    if valid_store is None and final_b1_delta is None:
+        fs = torch.tensor(_accumulate_true_loss_sums(
+            data_store, batch_size, raw_model,
+            raw_model.compute_properties, _shim._compute_cached,
+            use_autograd_forces, train_backend,
+            global_has_forces, global_has_virial, dtype, dev),
+            device=dev, dtype=torch.float64)
+        dist.all_reduce(fs)
+        final_b1_delta = (fs[7] / fs[8]).item() if fs[8] > 0 else 0.0
     if is_main:
-        raw_model.save_nep_txt(os.path.join(output_dir, "nep_final.txt"),
-                               max_NN_rad, max_NN_ang)
+        with _b1_shifted(raw_model, final_b1_delta or 0.0):
+            raw_model.save_nep_txt(os.path.join(output_dir, "nep_final.txt"),
+                                   max_NN_rad, max_NN_ang)
     if swa_model is not None and int(swa_model.n_averaged) == 0:
         _log("SWA window never reached (run ended before swa_start) — "
              "nep_average.txt not written")
@@ -1661,7 +1695,7 @@ def train_nep_sharded(
             data_store, batch_size, raw_model,
             raw_model.compute_properties, _shim._compute_cached,
             use_autograd_forces, train_backend, False, False, dtype, dev)
-        b1_t = torch.tensor([b1_sums[7], float(b1_sums[4])], device=dev,
+        b1_t = torch.tensor([b1_sums[7], float(b1_sums[8])], device=dev,
                             dtype=torch.float64)
         dist.all_reduce(b1_t)
         delta = (b1_t[0] / b1_t[1]).item() if b1_t[1] > 0 else 0.0
@@ -1684,25 +1718,38 @@ def train_nep_sharded(
             _log(f"\nDone. Best loss: {best_loss:.6e}")
         _log(f"Training time: {int(h):02d}:{int(m_):02d}:{s:04.1f}")
 
-        _log("\nRunning prediction on training set (final-epoch model)...")
-
-    # End-of-training predict: every rank still holds its data_store shard,
-    # so we reuse it — no xyz re-read, no neighbor-list rebuild, no model-
-    # file round-trip. Each rank predicts its own shard; rank 0 gathers the
-    # per-frame arrays via all_gather_object and writes the output files.
+    # End-of-training predict with the BEST model (nep_best.txt, written by
+    # rank 0 during training; the barrier orders that write before the
+    # reads): the *_train.out / *_test.out files then describe the model
+    # people actually use. Every rank still holds its data_store shard, so
+    # we reuse it — no xyz re-read, no neighbor-list rebuild. Each rank
+    # predicts its own shard; rank 0 gathers the per-frame arrays via
+    # all_gather_object and writes the output files.
+    if dist.is_initialized():
+        dist.barrier()
+    best_path = os.path.join(output_dir, "nep_best.txt")
+    if os.path.exists(best_path):
+        raw_model.load_weights_from_nep_txt(best_path)
+        if is_main:
+            _log("\nRunning final prediction (nep_best.txt)...")
+    elif is_main:
+        _log("\nRunning final prediction (final-epoch model, "
+             "no nep_best.txt found)...")
     pred_t0 = time.time()
     predict_from_store_sharded(
         raw_model, data_store, local_global_idx,
         n_total_frames=n_total,
         output_dir=output_dir,
-        batch_size=batch_size, verbose=is_main)
+        batch_size=batch_size, verbose=is_main,
+        metrics_log=_log if is_main else None, metrics_title="Training set")
     if valid_store is not None:
         predict_from_store_sharded(
             raw_model, valid_store, valid_local_global_idx,
             n_total_frames=n_valid_total,
             output_dir=output_dir,
             batch_size=batch_size, verbose=False,
-            suffix="test")
+            suffix="test",
+            metrics_log=_log if is_main else None, metrics_title="Validation set")
     if is_main:
         _log(f"  Prediction time: {time.time() - pred_t0:.1f}s")
 

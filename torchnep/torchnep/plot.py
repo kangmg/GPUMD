@@ -17,15 +17,15 @@ Everything is read from the files torchnep (and GPUMD) write:
 ``loss.out`` and ``energy_train.out`` / ``force_train.out`` /
 ``virial_train.out`` / ``stress_train.out`` (``*_test.out`` for the
 validation set; ``predict_dataset`` writes the same files). Optionally the
-extended-XYZ the outputs were computed for, to break errors down by element
-and ``config_type`` and to shift energies per element.
+extended-XYZ the outputs were computed for, to break errors down per
+element and to shift energies per element.
 
     from torchnep.plot import NEPPlotter
     p = NEPPlotter()                                  # Arial if installed
     p.loss("run/loss.out", out="loss.png")
     p.parity("run", split="train", kind="density", out="parity.png")
     p.dashboard("run", out="dashboard.png")           # loss + train/test parity
-    p.prediction("pred", xyz="test.xyz", out="pred.png")
+    p.errors("run", out="errors.png")                 # error distributions
 
 Every method returns the matplotlib Figure; with ``out`` it is also saved
 (and closed). Axis ranges always cover the full data, so outliers stay
@@ -34,7 +34,6 @@ visible.
 import os
 import re
 import warnings
-from collections import Counter
 
 import numpy as np
 
@@ -113,17 +112,43 @@ def read_outputs(path=".", split="train"):
     return out
 
 
+def exclude_frames(d, exclude, natoms):
+    """Copy of a :func:`read_outputs` dict without the frames in ``exclude``
+    (frame indices); ``natoms`` (atoms per frame) maps them to force rows."""
+    natoms = np.asarray(natoms, dtype=np.int64)
+    n = len(natoms)
+    keep = np.ones(n, bool)
+    keep[np.asarray(list(exclude), dtype=np.int64)] = False
+    out = {}
+    for key, v in d.items():
+        if key == "F":
+            if len(v["ref"]) != natoms.sum():
+                raise ValueError(f"force rows {len(v['ref'])} != sum of natoms {natoms.sum()}")
+            m = np.repeat(keep, natoms)
+        else:
+            if len(v["ref"]) != n:
+                raise ValueError(f"{key} rows {len(v['ref'])} != frames {n}")
+            m = keep
+        out[key] = {"pred": v["pred"][m], "ref": v["ref"][m], "mask": v["mask"][m]}
+    return out
+
+
 def stage2_epoch(path="."):
     """Epoch at which stage 2 started, from ``output.log`` ("Stage 2 from
-    epoch N") or ``nep.in`` (``start_stage2``, else half of ``epoch`` when
-    ``stage2 1``) in ``path``; None when not found / no stage 2."""
+    epoch N", or "starting stage 2 at epoch N" when stage 1 stopped early;
+    the last one wins) or ``nep.in`` (``start_stage2``, else half of
+    ``epoch`` when ``stage2 1``) in ``path``; None when not found / no
+    stage 2."""
     log = os.path.join(path, "output.log")
     if os.path.exists(log):
+        found = None
         with open(log, errors="replace") as fh:
             for line in fh:
-                m = re.search(r"Stage 2 from epoch (\d+)", line)
+                m = re.search(r"(?:Stage 2 from|starting stage 2 at) epoch (\d+)", line)
                 if m:
-                    return int(m.group(1))
+                    found = int(m.group(1))
+        if found is not None:
+            return found
     nep_in = os.path.join(path, "nep.in")
     if os.path.exists(nep_in):
         kv = {}
@@ -148,6 +173,8 @@ def frame_meta(xyz):
             line = fh.readline()
             if not line:
                 break
+            if not line.strip():                  # stray blank line between frames
+                continue
             n = int(line)
             hdr = fh.readline()
             m = re.search(r"config_type=(\S+)", hdr)
@@ -169,11 +196,21 @@ def _mae(a, b):
     return float(np.mean(np.abs(np.asarray(a, float) - np.asarray(b, float)))) if len(a) else float("nan")
 
 
-def _font_family(font):
-    """``font`` if matplotlib can find it, else None (matplotlib's default)."""
+def _font_family(font, font_dir=None):
+    """``font`` if matplotlib can find it, else None (matplotlib's default).
+    ``font_dir`` (or ``$TORCHNEP_FONT_DIR``): a folder of .ttf/.otf files
+    registered first — for machines without the font installed."""
     if not font:
         return None
     from matplotlib import font_manager as fm
+    font_dir = font_dir or os.environ.get("TORCHNEP_FONT_DIR")
+    if font_dir and os.path.isdir(font_dir):
+        for name in sorted(os.listdir(font_dir)):
+            if name.lower().endswith((".ttf", ".otf")):
+                try:
+                    fm.fontManager.addfont(os.path.join(font_dir, name))
+                except Exception:
+                    pass
     try:
         fm.findfont(fm.FontProperties(family=font), fallback_to_default=False)
         return font
@@ -211,21 +248,79 @@ def _dark(cmap_name):
     return matplotlib.colormaps[cmap_name](0.85)
 
 
-def _kde(x, grid, n_max=100_000, rng=np.random.default_rng(0)):
-    """Gaussian kernel density of ``x`` on ``grid`` (Silverman bandwidth),
-    on a random subsample of at most ``n_max`` points."""
-    x = np.asarray(x, float).ravel()
-    if len(x) > n_max:
-        x = x[rng.choice(len(x), n_max, replace=False)]
-    sd = float(x.std())
-    if sd <= 0:
-        return np.zeros_like(grid)
-    h = 1.06 * sd * len(x) ** (-0.2)
-    out = np.zeros_like(grid)
-    for i in range(0, len(x), 20_000):
-        z = (grid[:, None] - x[None, i:i + 20_000]) / h
-        out += np.exp(-0.5 * z * z).sum(1)
-    return out / (len(x) * h * np.sqrt(2 * np.pi))
+def _hex_counts(x, y, extent, sx, sy, chunk=20_000_000):
+    """Counts of (x, y) in the regular hexagonal lattice with spacing ``sx``
+    (x) and ``sy`` (y) over ``extent`` — the two offset rectangular lattices
+    of matplotlib's hexbin, binned in chunks (O(N), little memory). Returns
+    (centres (M, 2), counts (M,)) of the occupied cells."""
+    x0, x1, y0, y1 = extent
+    nx, ny = int(np.ceil((x1 - x0) / sx)), int(np.ceil((y1 - y0) / sy))
+    n1 = (nx + 1) * (ny + 1)
+    counts = np.zeros(n1 + nx * ny, dtype=np.int64)
+    x, y = np.ravel(x), np.ravel(y)
+    for i in range(0, len(x), chunk):
+        u = (np.asarray(x[i:i + chunk], float) - x0) / sx
+        v = (np.asarray(y[i:i + chunk], float) - y0) / sy
+        ok = (u >= 0) & (u <= nx) & (v >= 0) & (v <= ny)
+        u, v = u[ok], v[ok]
+        i1, j1 = np.rint(u).astype(np.int64), np.rint(v).astype(np.int64)
+        i2 = np.clip(np.floor(u).astype(np.int64), 0, nx - 1)
+        j2 = np.clip(np.floor(v).astype(np.int64), 0, ny - 1)
+        d1 = (u - i1) ** 2 + 3.0 * (v - j1) ** 2
+        d2 = (u - i2 - 0.5) ** 2 + 3.0 * (v - j2 - 0.5) ** 2
+        idx = np.where(d1 < d2, i1 * (ny + 1) + j1, n1 + i2 * ny + j2)
+        counts += np.bincount(idx, minlength=len(counts))
+    occ = np.nonzero(counts)[0]
+    first = occ < n1
+    cx = np.where(first, occ // (ny + 1), (occ - n1) // ny + 0.5)
+    cy = np.where(first, occ % (ny + 1), (occ - n1) % ny + 0.5)
+    return np.column_stack([x0 + cx * sx, y0 + cy * sy]), counts[occ]
+
+
+def _density(ax, x, y, extent, cmap, zorder=2, bins=80, cmap_range=(0.1, 0.9), cell="hex",
+             cmap_reverse=True):
+    """Log-count density of (x, y) over ``extent`` (x0, x1, y0, y1), binned
+    in O(N) with little memory (hundreds of millions of points are fine).
+    ``cell="hex"``: regular hexagons (regular on screen, whatever the axes'
+    aspect), ``bins`` of them across the x range; ``"square"``: a 2-D
+    histogram with ``bins`` cells per axis (or ``(nx, ny)``). Empty cells
+    are transparent. Returns the mappable (for a colorbar)."""
+    import matplotlib.pyplot as plt
+    from matplotlib import colors as mcolors
+    from matplotlib.collections import PolyCollection
+    x0, x1, y0, y1 = extent
+    # cmap_range: the part of the colormap used (clear of its white end);
+    # cmap_reverse: sparse cells (the outliers one looks for) get the end of
+    # the range that is normally used for crowded cells
+    lo_c, hi_c = sorted(float(c) for c in cmap_range)
+    base = plt.get_cmap(cmap)
+    stops = np.linspace(hi_c, lo_c, 256) if cmap_reverse else np.linspace(lo_c, hi_c, 256)
+    cm = mcolors.ListedColormap(base(stops), name=f"{base.name}_{'rev' if cmap_reverse else 'part'}")
+    if cell == "square":
+        nb = (bins, bins) if np.isscalar(bins) else bins
+        h, xe, ye = np.histogram2d(np.ravel(x).astype(float), np.ravel(y).astype(float), bins=nb,
+                                   range=[[x0, x1], [y0, y1]])
+        h = np.ma.masked_less(h.T, 1)
+        return ax.pcolormesh(xe, ye, h, cmap=cm, norm=mcolors.LogNorm(vmin=1, vmax=max(float(h.max()), 2)),
+                             rasterized=True, zorder=zorder, shading="flat")
+    if cell != "hex":
+        raise ValueError(f"cell must be 'hex' or 'square', got {cell!r}")
+    nx = int(bins if np.isscalar(bins) else bins[0])
+    sx = (x1 - x0) / nx
+    # y spacing for hexagons that are regular in display space
+    fw, fh = ax.figure.get_size_inches()
+    pos = ax.get_position()
+    w_in, h_in = pos.width * fw, pos.height * fh
+    sy = np.sqrt(3.0) * sx * ((y1 - y0) / h_in) / ((x1 - x0) / w_in)
+    centres, c = _hex_counts(x, y, extent, sx, sy)
+    hexagon = np.array([[0.5, -0.5], [0.5, 0.5], [0.0, 1.0], [-0.5, 0.5], [-0.5, -0.5], [0.0, -1.0]]) \
+        * [sx, sy / 3.0]
+    verts = centres[:, None, :] + hexagon[None, :, :]
+    col = PolyCollection(verts, array=c.astype(float), cmap=cm,
+                         norm=mcolors.LogNorm(vmin=1, vmax=max(float(c.max()) if len(c) else 2.0, 2.0)),
+                         edgecolors="face", linewidths=0.2, rasterized=True, zorder=zorder)
+    ax.add_collection(col)
+    return col
 
 
 _QTY = {   # key: (title, unit, error unit, error scale)
@@ -245,6 +340,83 @@ DEFAULT_COLORS = {"train": PALETTE["blue"], "valid": PALETTE["pink"],
 DEFAULT_CMAPS = {"train": "Blues", "valid": "Reds"}
 
 
+# Periodic-table layout: symbol -> (row, column), 18 columns, lanthanides and
+# actinides in two extra rows (rows 9 and 10, columns 4-18 in the usual way).
+_PT_ROWS = [
+    "H . . . . . . . . . . . . . . . . He",
+    "Li Be . . . . . . . . . . B C N O F Ne",
+    "Na Mg . . . . . . . . . . Al Si P S Cl Ar",
+    "K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr",
+    "Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe",
+    "Cs Ba * Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn",
+    "Fr Ra ** Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og",
+    ". . . La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu",
+    ". . . Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr",
+]
+PT_POSITIONS = {}
+for _r, _row in enumerate(_PT_ROWS):
+    for _c, _sym in enumerate(_row.split()):
+        if _sym not in (".", "*", "**"):
+            PT_POSITIONS[_sym] = (_r + (0.5 if _r >= 7 else 0), _c)   # half a row of gap before the f-block
+
+
+# Chemical families (for the periodic-table outlines and legend)
+PT_FAMILIES = [
+    ("Alkali metals", "Li Na K Rb Cs Fr", "#1f77b4"),
+    ("Alkaline-earth metals", "Be Mg Ca Sr Ba Ra", "#17becf"),
+    ("3d transition metals", "Sc Ti V Cr Mn Fe Co Ni Cu Zn", "#2ca02c"),
+    ("4d transition metals", "Y Zr Nb Mo Tc Ru Rh Pd Ag Cd", "#98df8a"),
+    ("5d transition metals", "Hf Ta W Re Os Ir Pt Au Hg", "#bcbd22"),
+    ("Post-transition metals", "Al Ga In Sn Tl Pb Bi", "#ff7f0e"),
+    ("Metalloids", "B Si Ge As Sb Te", "#9467bd"),
+    ("Non-metals", "H C N O F P S Cl Se Br I", "#d62728"),
+    ("Noble gases", "He Ne Ar Kr Xe Rn", "#7f7f7f"),
+    ("Lanthanides (4f)", "La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu", "#e377c2"),
+    ("Actinides (5f)", "Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr", "#c49c94"),
+]
+
+
+def _equal_ticks(ax, lo, hi, nbins=5):
+    """Parity panel: the same limits and the same tick positions on the DFT (x) and NEP (y) axes."""
+    from matplotlib.ticker import MaxNLocator
+    t = MaxNLocator(nbins=nbins, steps=[1, 2, 2.5, 5, 10]).tick_values(lo, hi)
+    t = t[(t >= lo - 1e-9 * (hi - lo)) & (t <= hi + 1e-9 * (hi - lo))]
+    ax.set_xticks(t); ax.set_yticks(t)
+    ax.set_xlim(lo, hi); ax.set_ylim(lo, hi)
+
+
+def element_errors(path, xyz, split="train"):
+    """Per-element RMSEs of the ``*_<split>.out`` outputs of ``path`` for the
+    frames of ``xyz``: ``{"E": {el: meV/atom}, "F": {el: meV/A},
+    "n_atoms": {el: count}, "n_frames": {el: count}}``. The force RMSE is
+    over the atoms of the element; the energy RMSE over the frames that
+    contain it (per-atom energies, every frame weighted once)."""
+    d = read_outputs(path, split)
+    natoms, species, _ = frame_meta(xyz)
+    out = {"E": {}, "F": {}, "n_atoms": {}, "n_frames": {}}
+    if "F" in d:
+        sym = np.concatenate([np.asarray(s) for s in species])
+        if len(sym) != len(d["F"]["ref"]):
+            raise ValueError(f"{xyz} has {len(sym)} atoms, the force file {len(d['F']['ref'])} rows")
+        err2 = ((d["F"]["pred"] - d["F"]["ref"]) ** 2).sum(1)
+        for e in np.unique(sym):
+            m = sym == e
+            out["F"][str(e)] = float(np.sqrt(err2[m].sum() / (3 * m.sum())) * 1e3)
+            out["n_atoms"][str(e)] = int(m.sum())
+    if "E" in d:
+        if len(natoms) != len(d["E"]["ref"]):
+            raise ValueError(f"{xyz} has {len(natoms)} frames, the energy file {len(d['E']['ref'])} rows")
+        de2 = (d["E"]["pred"] - d["E"]["ref"]) ** 2
+        frames_of = {}
+        for i, s in enumerate(species):
+            for e in set(s):
+                frames_of.setdefault(e, []).append(i)
+        for e, idx in frames_of.items():
+            out["E"][e] = float(np.sqrt(de2[idx].mean()) * 1e3)
+            out["n_frames"][e] = len(idx)
+    return out
+
+
 def _cm(*v):
     return tuple(x / 2.54 for x in v)
 
@@ -259,10 +431,17 @@ class NEPPlotter:
     fontsize : float
         Base font size in points (labels; ticks and legends one point smaller).
     dpi : int
-        Figure / saved-file resolution.
+        Figure / saved-file resolution (default 300).
     cmaps : dict
         Colormaps of the density (hexbin) panels per set, overrides of
         ``DEFAULT_CMAPS`` (``train``: Blues, ``valid``: Reds).
+    cmap_range : (float, float)
+        Part of each density colormap used (default ``(0.1, 0.9)``), kept
+        clear of the colormap's white end.
+    cmap_reverse : bool
+        ``True`` (default): density colormaps run reversed, so cells with few
+        points (the outliers) take the dark end and crowded cells the light
+        end; ``False``: the usual direction (crowded cells dark).
     max_points : int
         Scatter panels draw at most this many points (a fixed random
         subsample); metrics always use every point.
@@ -276,15 +455,19 @@ class NEPPlotter:
     frame : bool
         ``False`` (default): only the left and bottom spines; ``True``: the
         full box with ticks on all four sides.
+    font_dir : str
+        Folder of .ttf/.otf files to register before looking up ``font``
+        (default: the ``TORCHNEP_FONT_DIR`` environment variable).
     rc : dict
         Extra matplotlib rcParams applied on top of the built-in style.
     """
 
-    def __init__(self, font="Arial", fontsize=7, dpi=200, cmaps=None,
+    def __init__(self, font="Arial", fontsize=7, dpi=300, cmaps=None,
                  max_points=300_000, colors=None, panel_labels="abcdefghijkl",
-                 label_format="{}", label_weight="bold", frame=False, rc=None):
+                 label_format="{}", label_weight="bold", frame=False, rc=None,
+                 font_dir=None, cmap_range=(0.1, 0.9), cmap_reverse=True):
         import matplotlib  # noqa: F401  (fail early with a clear message)
-        fam = _font_family(font)
+        fam = _font_family(font, font_dir)
         fs = float(fontsize)
         self.rc = {
             "font.family": fam or "sans-serif",
@@ -306,20 +489,13 @@ class NEPPlotter:
         self.colors = dict(DEFAULT_COLORS, **(colors or {}))
         self.cmaps = dict(DEFAULT_CMAPS, **(cmaps or {}))
         self.cmap = self.cmaps["train"]
+        self.cmap_range = (float(cmap_range[0]), float(cmap_range[1]))
+        self.cmap_reverse = bool(cmap_reverse)
         self.max_points = int(max_points)
         self.panel_labels = list(panel_labels) if panel_labels else []
         self.label_format = label_format
         self.label_weight = label_weight
         self._rng = np.random.default_rng(0)
-
-    # kept for the simpler figures below
-    @property
-    def c_train(self):
-        return self.colors["train"]
-
-    @property
-    def c_test(self):
-        return self.colors["valid"]
 
     def _label_panels(self, axes, dx=-22, dy=1):
         """Panel labels at the top-left corner outside every axes, offset in
@@ -340,123 +516,60 @@ class NEPPlotter:
             plt.close(fig)
         return fig
 
-    def _small(self, n=1):
-        return self.rc["font.size"] - n
-
-    def _parity_panel(self, ax, ref, pred, key, kind="scatter", color=None,
-                      label=None, note=None):
-        """One parity panel over the FULL data range with the diagonal and
-        RMSE / MAE / N annotated. ``ref``/``pred`` are flattened."""
-        ref = np.asarray(ref, float).ravel()
-        pred = np.asarray(pred, float).ravel()
-        title, unit, eunit, scale = _QTY[key]
-        color = color or self.c_train
-        ax.set_title(title + (f" ({label})" if label else "") + (f", {note}" if note else ""))
-        if len(ref) == 0:
+    def _hist_panel(self, ax, sets, key, bins=120):
+        """Histograms of ``pred - ref`` of every set in the error unit, log
+        counts, each annotated with RMSE / MAE / max in its own top corner."""
+        title, _, eunit, scale = _QTY[key]
+        errs = [(label, (np.ravel(pred).astype(float) - np.ravel(ref).astype(float)) * scale, sk)
+                for label, ref, pred, sk in sets if len(np.ravel(ref))]
+        ax.set_xlabel(f"NEP \N{MINUS SIGN} DFT {title.lower()} ({eunit})")
+        ax.set_ylabel("Count")
+        if not errs:
             ax.text(0.5, 0.5, "no data", ha="center", va="center", transform=ax.transAxes)
             return
-        lo = float(min(ref.min(), pred.min()))
-        hi = float(max(ref.max(), pred.max()))
-        pad = 0.03 * (hi - lo) + 1e-9
-        lo, hi = lo - pad, hi + pad
-        if kind == "density":
-            ax.hexbin(ref, pred, gridsize=120, extent=(lo, hi, lo, hi), mincnt=1,
-                      bins="log", cmap=self.cmap, rasterized=True)
-        else:
-            if len(ref) > self.max_points:
-                sel = self._rng.choice(len(ref), self.max_points, replace=False)
-                r, p = ref[sel], pred[sel]
-            else:
-                r, p = ref, pred
-            ax.scatter(r, p, s=4, alpha=0.5, color=color, edgecolors="none",
-                       rasterized=True)
-        ax.plot([lo, hi], [lo, hi], "--", color="0.3", lw=0.8, zorder=0)
-        ax.set_xlim(lo, hi)
-        ax.set_ylim(lo, hi)
-        ax.set_aspect("equal", adjustable="box")
-        ax.set_xlabel(f"DFT {title.lower()} ({unit})")
-        ax.set_ylabel(f"NEP {title.lower()} ({unit})")
-        ax.text(0.04, 0.96,
-                f"RMSE {_rmse(ref, pred) * scale:.1f} {eunit}\n"
-                f"MAE {_mae(ref, pred) * scale:.1f} {eunit}\nN = {len(ref):,}",
-                transform=ax.transAxes, ha="left", va="top", fontsize=self._small(),
-                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="none", alpha=0.75))
-
-    def _hist_panel(self, ax, err, key, color=None, bins=120):
-        """Histogram of ``pred - ref`` in the error unit, with RMSE / MAE / max."""
-        err = np.asarray(err, float).ravel() * _QTY[key][3]
-        title, _, eunit, _ = _QTY[key]
-        ax.set_title(f"{title} error")
-        if len(err) == 0:
-            ax.text(0.5, 0.5, "no data", ha="center", va="center", transform=ax.transAxes)
-            return
-        lo, hi = float(err.min()), float(err.max())
+        allerr = np.concatenate([e for _, e, _ in errs])
+        lo, hi = float(allerr.min()), float(allerr.max())
         if hi - lo < 1e-9:                      # constant error: one finite bin
             lo, hi = lo - 0.5, hi + 0.5
-        ax.hist(err, bins=bins, range=(lo, hi), color=color or self.c_train, alpha=0.75)
-        ax.axvline(0.0, color="0.3", lw=0.8, ls="--")
-        ax.set_xlabel(f"NEP − DFT {title.lower()} ({eunit})")
-        ax.set_ylabel("count")
+        corners = {"train": dict(x=0.03, y=0.97, ha="left"),
+                   "valid": dict(x=0.97, y=0.97, ha="right")}
+        for k, (label, err, sk) in enumerate(errs):
+            color = self.colors[sk]
+            ax.hist(err, bins=bins, range=(lo, hi), color=color, alpha=0.35 if len(errs) > 1 else 0.6,
+                    zorder=2 + k)
+            ax.hist(err, bins=bins, range=(lo, hi), histtype="step", color=color, lw=0.7,
+                    zorder=4 + k)
+            c = corners[sk]
+            ax.text(c["x"], c["y"],
+                    f"{label}\nRMSE = {np.sqrt(np.mean(err ** 2)):.1f}\n"
+                    f"MAE = {np.mean(np.abs(err)):.1f}\nmax = {np.abs(err).max():.1f}",
+                    transform=ax.transAxes, ha=c["ha"], va="top", color=color,
+                    fontsize=self.rc["font.size"], linespacing=1.3, zorder=10)
+        ax.axvline(0.0, color="grey", lw=0.7, ls="--", zorder=1)
         ax.set_yscale("log")
-        ax.text(0.97, 0.96,
-                f"RMSE {np.sqrt(np.mean(err ** 2)):.1f}\nMAE {np.mean(np.abs(err)):.1f}\n"
-                f"max {np.abs(err).max():.1f} {eunit}",
-                transform=ax.transAxes, ha="right", va="top", fontsize=self._small(),
-                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="none", alpha=0.75))
+        ax.set_xlim(lo, hi)
+        top = ax.get_ylim()[1]
+        ax.set_ylim(0.7, top ** 1.35)           # headroom for the annotations (log axis)
 
-    def _force_vs_magnitude(self, ax, d):
-        fref = np.linalg.norm(d["F"]["ref"], axis=1)
-        ferr = np.linalg.norm(d["F"]["pred"] - d["F"]["ref"], axis=1)
-        ax.hexbin(fref, ferr, gridsize=100, mincnt=1, bins="log", cmap=self.cmap,
-                  rasterized=True)
+    def _force_vs_magnitude(self, ax, sets):
+        """|NEP - DFT force| against |DFT force|, one colour per set."""
         ax.set_xlabel("|DFT force| (eV/Å)")
-        ax.set_ylabel("|NEP − DFT force| (eV/Å)")
-        ax.set_title("Force error vs magnitude")
-
-    def _bar_panel(self, ax, names, values, counts, ylabel, title, color):
-        ax.bar(range(len(names)), values, color=color, alpha=0.8)
-        ax.set_xticks(range(len(names)))
-        ax.set_xticklabels(names, rotation=90 if len(names) > 8 else 0)
-        ax.set_ylabel(ylabel)
-        ax.set_title(title)
-        top = max(values) if len(values) else 1.0
-        ax.set_ylim(0, top * 1.25)
-        for i, (v, c) in enumerate(zip(values, counts)):
-            ax.text(i, v + 0.02 * top, f"{c:,}", ha="center", va="bottom",
-                    fontsize=self._small(3), rotation=90 if len(names) > 8 else 0)
-
-    def _breakdown_panels(self, d, meta, e_pred=None):
-        """(name, draw_fn) list: force RMSE per element and, when the xyz has
-        several config_types, energy RMSE per config_type."""
-        natoms, species, ctypes = meta
-        panels = []
-        if "F" in d:
-            sym = np.concatenate([np.asarray(s) for s in species])
-            if len(sym) != len(d["F"]["ref"]):
-                raise ValueError(f"xyz has {len(sym)} atoms, the force file {len(d['F']['ref'])}")
-            err2 = ((d["F"]["pred"] - d["F"]["ref"]) ** 2).sum(1)
-            els = sorted(set(sym))
-            rm = np.array([np.sqrt(err2[sym == e].sum() / (3 * (sym == e).sum())) * 1e3 for e in els])
-            cnt = [int((sym == e).sum()) for e in els]
-            order = np.argsort(rm)[::-1]
-            names_e = [els[i] for i in order]
-            vals_e, cnt_e = list(rm[order]), [cnt[i] for i in order]
-            panels.append(lambda ax, n=names_e, v=vals_e, c=cnt_e: self._bar_panel(
-                ax, n, v, c, "force RMSE (meV/Å)", "Force RMSE per element (atom count)",
-                self.c_train))
-        if "E" in d and len(set(ctypes)) > 1:
-            if len(natoms) != len(d["E"]["ref"]):
-                raise ValueError(f"xyz has {len(natoms)} frames, the energy file {len(d['E']['ref'])}")
-            ct = np.asarray(ctypes)
-            pred = d["E"]["pred"] if e_pred is None else e_pred
-            de = (pred - d["E"]["ref"]) * 1e3
-            names = [c for c, _ in Counter(ctypes).most_common(30)]
-            rm = [float(np.sqrt(np.mean(de[ct == c] ** 2))) for c in names]
-            cnt = [int((ct == c).sum()) for c in names]
-            panels.append(lambda ax, n=names, v=rm, c=cnt: self._bar_panel(
-                ax, n, v, c, "energy RMSE (meV/atom)",
-                "Energy RMSE per config_type (frame count)", self.c_test))
-        return panels
+        ax.set_ylabel("|NEP \N{MINUS SIGN} DFT force| (eV/Å)")
+        for k, (label, ref, pred, sk) in enumerate(sets):
+            ref, pred = np.atleast_2d(ref), np.atleast_2d(pred)
+            if ref.size == 0:
+                continue
+            x = np.linalg.norm(ref, axis=1)
+            y = np.linalg.norm(pred - ref, axis=1)
+            if len(x) > self.max_points:
+                sel = self._rng.choice(len(x), self.max_points, replace=False)
+                x, y = x[sel], y[sel]
+            ax.scatter(x, y, s=2, alpha=0.5, color=self.colors[sk], edgecolors="none",
+                       rasterized=True, label=label, zorder=2 + k)
+        if len(sets) > 1:
+            leg = ax.legend(loc="upper right", frameon=True, facecolor="white",
+                            edgecolor="none", framealpha=1.0, borderpad=0.3, handletextpad=0.3)
+            leg.set_zorder(20)
 
     def loss(self, path, out=None, stage2="auto", stress=False, figsize=None):
         """Training curves from ``loss.out``: the E / F / V RMSEs against the
@@ -478,11 +591,10 @@ class NEPPlotter:
             self._rmse_curves(ax, d, stage2, keys)
         return self._finish(fig, out)
 
-    def _block(self, fig, box, sets, q, kind, margins):
+    def _block(self, fig, box, sets, q, kind, margins, bins=80, cell="hex"):
         """One quantity: square parity panel at ``box = (x0, y0, L)`` (cm) and,
-        with ``margins``, the error against the DFT value on top and the
-        error density on the right. Returns (main axes, top axes or None,
-        hexbin handles)."""
+        with ``margins``, the error (NEP − DFT) against the DFT value in a strip
+        on top. Returns (main axes, top axes or None, density handles)."""
         W, H = fig.get_size_inches() * 2.54
         x0, y0, L = box
         gap, strip = 0.12, 0.3 * L
@@ -490,12 +602,10 @@ class NEPPlotter:
         def add(x, y, w, h):
             return fig.add_axes([x / W, y / H, w / W, h / H])
         ax = add(x0, y0, L, L)
-        handles = self._parity_overlay(ax, sets, q, kind)
+        handles = self._parity_overlay(ax, sets, q, kind, bins=bins, cell=cell)
         if not margins:
             return ax, None, handles
         ax_top = add(x0, y0 + L + gap, L, strip)
-        ax_right = add(x0 + L + gap, y0, strip, L)
-        title, unit, _, _ = _QTY[q]
         errs = []
         for k, (label, ref, pred, sk) in enumerate(sets):
             ref, pred = np.ravel(ref).astype(float), np.ravel(pred).astype(float)
@@ -503,8 +613,7 @@ class NEPPlotter:
             errs.append((err, sk))
             color = self.colors[sk] if kind != "density" else _dark(self.cmaps[sk])
             if kind == "density":
-                ax_top.hexbin(ref, err, gridsize=(90, 22), mincnt=1, bins="log",
-                              cmap=self.cmaps[sk], rasterized=True, linewidths=0.1, zorder=2 + k)
+                pass                                    # drawn below, once the error range is known
             else:
                 if len(ref) > self.max_points:
                     sel = self._rng.choice(len(ref), self.max_points, replace=False)
@@ -512,6 +621,7 @@ class NEPPlotter:
                 ax_top.scatter(ref, err, s=2, alpha=0.5, color=color, edgecolors="none",
                                rasterized=True, zorder=2 + k)
         ax_top.axhline(0.0, color="grey", lw=0.7, ls="--", zorder=1)
+        ax_top.set_xticks(ax.get_xticks())
         ax_top.set_xlim(ax.get_xlim())
         ax_top.set_ylabel("Error")               # same unit as the axes below
         ax_top.tick_params(labelbottom=False)
@@ -521,42 +631,49 @@ class NEPPlotter:
             if hi - lo < 1e-12:
                 lo, hi = lo - 0.5, hi + 0.5
             lo, hi = lo - 0.04 * (hi - lo), hi + 0.04 * (hi - lo)
-            grid = np.linspace(lo, hi, 300)
-            for err, sk in errs:
-                color = self.colors[sk] if kind != "density" else _dark(self.cmaps[sk])
-                dens = _kde(err, grid)
-                ax_right.fill_betweenx(grid, 0, dens, color=color, alpha=0.35, lw=0)
-                ax_right.plot(dens, grid, color=color, lw=0.9)
-            ax_right.axhline(0.0, color="grey", lw=0.7, ls="--", zorder=1)
+            if kind == "density":
+                xl = ax.get_xlim()
+                for k, (label, ref, pred, sk) in enumerate(sets):
+                    ref, pred = np.ravel(ref).astype(float), np.ravel(pred).astype(float)
+                    _density(ax_top, ref, pred - ref, (xl[0], xl[1], lo, hi), self.cmaps[sk],
+                             zorder=2 + k, cell=cell, cmap_range=self.cmap_range, cmap_reverse=self.cmap_reverse,
+                             bins=bins if cell == "hex" else (bins, max(10, bins // 3)))
             ax_top.set_ylim(lo, hi)
-            ax_right.set_ylim(lo, hi)
-            ax_right.set_xlim(0, None)
-        ax_right.set_xlabel("Density")
-        ax_right.set_xticks([])
-        ax_right.tick_params(labelleft=False)
         return ax, ax_top, handles
 
     def parity(self, path, kind="scatter", margins=False, virial=False, out=None,
-               quantities=None, size=4.0, shift_energy=None, xyz=None, title=None):
+               quantities=None, size=4.0, shift_energy=None, xyz=None, title=None,
+               exclude=None, natoms=None, bins=80, cell="hex"):
         """Parity plots of the run in ``path``: energy, force and stress (the
         last only with stress labels) with training and validation overlaid
-        and R^2 / RMSE / MAE per set. ``kind="density"``: log-count hexbins
+        and R^2 / RMSE / MAE per set. ``kind="density"``: log-count 2-D histograms
         (training Blues, validation Reds) with a small horizontal colorbar
-        under every panel. ``margins=True`` adds the error distribution
-        around each panel: NEP − DFT against the DFT value on top, a kernel
-        density estimate of the error on the right. ``virial=True`` shows the
+        under every panel. ``margins=True`` adds a strip on top of each panel
+        with the error NEP − DFT against the DFT value. The DFT and NEP axes
+        share limits and ticks. ``virial=True`` shows the
         virial (eV/atom) instead of the stress in the third panel;
         ``quantities`` overrides the panels altogether (any of ``E F V S``);
         ``shift_energy`` (``"mean"`` /
         ``"element"``, needs ``xyz``) removes a reference offset from the
-        predicted energies; ``size`` is the side of one panel in cm."""
+        predicted energies; ``size`` is the side of one panel in cm.
+        ``exclude``: frame indices (of the training split) to leave out, e.g.
+        an outlier list — needs ``natoms`` (atoms per frame, or the ``xyz``)
+        to drop their force rows too. ``bins``: density cells across the x
+        axis (default 80; fewer = larger cells); ``cell``: ``"hex"`` (default)
+        or ``"square"``."""
         import matplotlib.pyplot as plt
-        from matplotlib.ticker import LogLocator, NullFormatter
+        from matplotlib.ticker import LogLocator, NullLocator
         splits = [sp for sp in ("train", "test")
                   if os.path.exists(os.path.join(path, f"energy_{sp}.out"))]
         if not splits:
             raise FileNotFoundError(f"no energy_train.out / energy_test.out in {path}")
         data = {sp: read_outputs(path, sp) for sp in splits}
+        if exclude is not None and "train" in data:
+            if natoms is None:
+                if xyz is None:
+                    raise ValueError("exclude= needs natoms= (atoms per frame) or xyz=")
+                natoms = frame_meta(xyz)[0]
+            data["train"] = exclude_frames(data["train"], exclude, natoms)
         if shift_energy:
             meta = frame_meta(xyz) if xyz else None
             for sp in splits:
@@ -570,7 +687,7 @@ class NEPPlotter:
         L = float(size)
         left, top, gap = 1.25, 0.55, 0.12                  # margins in cm
         strip = 0.3 * L if margins else 0.0
-        right = 0.35 + (strip + gap if margins else 0.0)
+        right = 0.35
         cbar_h = 0.75 if kind == "density" else 0.0         # bar + its label
         bottom = 0.95 + cbar_h
         block = left + L + right
@@ -581,7 +698,7 @@ class NEPPlotter:
             mains, tops, per_block = [], [], []
             for i, q in enumerate(qs):
                 ax, ax_top, h = self._block(fig, (i * block + left, bottom, L),
-                                            self._sets(data, q), q, kind, margins)
+                                            self._sets(data, q), q, kind, margins, bins=bins, cell=cell)
                 mains.append(ax)
                 tops.append(ax_top)
                 per_block.append(h)
@@ -590,55 +707,137 @@ class NEPPlotter:
             if kind == "density":
                 for i, h in enumerate(per_block):
                     keys = [k for k in ("train", "valid") if k in h]
-                    bw = (L - 0.3 * (len(keys) - 1)) / max(1, len(keys))
+                    bw = (L - 0.6 * (len(keys) - 1)) / max(1, len(keys))
                     for j, k in enumerate(keys):
-                        x = (i * block + left + j * (bw + 0.3)) / W
+                        x = (i * block + left + j * (bw + 0.6)) / W
                         cax = fig.add_axes([x, 0.5 / H, bw / W, 0.14 / H])
                         cb = fig.colorbar(h[k], cax=cax, orientation="horizontal")
                         cb.set_label("Training count" if k == "train" else "Validation count",
                                      labelpad=1)
                         cb.ax.xaxis.set_major_locator(LogLocator(base=10, numticks=4))
-                        cb.ax.xaxis.set_minor_locator(LogLocator(base=10, subs="auto", numticks=6))
-                        cb.ax.xaxis.set_minor_formatter(NullFormatter())
+                        cb.ax.xaxis.set_minor_locator(NullLocator())
                         cb.ax.tick_params(length=1.5, pad=1, labelsize=self.rc["font.size"] - 1)
-                        cb.ax.tick_params(which="minor", length=1.0)
             if title:
                 fig.suptitle(title)
         return self._finish(fig, out)
 
-    def errors(self, path, split="train", out=None, xyz=None,
-               quantities=("E", "F", "V"), shift_energy=None):
-        """Error distributions of the ``*_<split>.out`` files: histograms of
-        NEP − DFT for E / F / V, the force error against the force magnitude
-        and — with the ``xyz`` the outputs belong to — the force RMSE per
-        element and the energy RMSE per ``config_type``."""
+    def periodic_table(self, values=None, path=None, xyz=None, split="train",
+                       quantities=("E", "F"), out=None, cmap="YlOrRd", vmax=None,
+                       title=None, size=0.62, families=False):
+        """Periodic table coloured by a per-element number: either the
+        per-element RMSEs of a run (``path`` + ``xyz`` -> :func:`element_errors`,
+        one table per entry of ``quantities``) or your own ``values``
+        (``{label: {element: value}}``). Elements without a value are grey.
+        ``vmax``: colour-scale top (default: the largest value); ``size``: cell
+        side in cm; ``families=True`` outlines the chemical families of the
+        elements that carry a value (``PT_FAMILIES``) with a legend below."""
         import matplotlib.pyplot as plt
-        d = read_outputs(path, split)
-        qs = [q for q in quantities if q in d]
-        meta = frame_meta(xyz) if xyz else None
-        e_pred = shift_energy_fn(d, shift_energy, meta) if "E" in d else None
-        extra = self._breakdown_panels(d, meta, e_pred) if meta else []
-        n_cols = len(qs) + (1 if "F" in d else 0)
-        n_rows = 1 + (1 if extra else 0)
+        from matplotlib import colors as mcolors
+        from matplotlib.patches import Rectangle
+        if values is None:
+            if path is None or xyz is None:
+                raise ValueError("periodic_table needs values= or path= and xyz=")
+            errs = element_errors(path, xyz, split)
+            units = {"E": "Energy RMSE (meV/atom)", "F": "Force RMSE (meV/Å)"}
+            values = {units[q]: errs[q] for q in quantities if errs.get(q)}
+        panels = list(values.items())
+        ncol, nrow = 18, 9.5
+        w = ncol * size + 0.4
+        h = len(panels) * (nrow * size + 1.2 + (1.4 if families else 0.0))
         with plt.rc_context(self.rc):
-            fig = plt.figure(figsize=(3.7 * n_cols, 3.3 * n_rows))
-            gs = fig.add_gridspec(n_rows, n_cols)
-            col = 0
-            for q in qs:
-                m = d[q]["mask"]
-                pred = e_pred if q == "E" else d[q]["pred"]
-                self._hist_panel(fig.add_subplot(gs[0, col]), pred[m] - d[q]["ref"][m], q)
-                col += 1
-            if "F" in d:
-                self._force_vs_magnitude(fig.add_subplot(gs[0, col]), d)
-            if extra:
-                bounds = np.linspace(0, n_cols, len(extra) + 1).astype(int)
-                for k, draw in enumerate(extra):
-                    draw(fig.add_subplot(gs[1, bounds[k]:bounds[k + 1]]))
-            fig.tight_layout()
+            fig, axes = plt.subplots(len(panels), 1, figsize=_cm(w, h), squeeze=False)
+            for ax, (label, vals) in zip(axes.ravel(), panels):
+                vmax_ = vmax or (max(vals.values()) if vals else 1.0)
+                norm = mcolors.Normalize(vmin=0.0, vmax=vmax_)
+                cm_ = plt.get_cmap(cmap)
+                for sym, (r, c) in PT_POSITIONS.items():
+                    x, y = c, nrow - 1 - r
+                    if sym in vals:
+                        v = vals[sym]
+                        fc = cm_(norm(v))
+                        lum = 0.299 * fc[0] + 0.587 * fc[1] + 0.114 * fc[2]
+                        tc = "white" if lum < 0.5 else "black"
+                        ax.add_patch(Rectangle((x, y), 1, 1, facecolor=fc, edgecolor="white", lw=0.6))
+                        ax.text(x + 0.5, y + 0.62, sym, ha="center", va="center", color=tc,
+                                fontsize=self.rc["font.size"], fontweight="bold")
+                        ax.text(x + 0.5, y + 0.24, f"{v:.0f}" if v >= 10 else f"{v:.1f}",
+                                ha="center", va="center", color=tc, fontsize=self.rc["font.size"] - 1.5)
+                    else:
+                        ax.add_patch(Rectangle((x, y), 1, 1, facecolor="#ececec", edgecolor="white", lw=0.6))
+                        ax.text(x + 0.5, y + 0.5, sym, ha="center", va="center", color="#9a9a9a",
+                                fontsize=self.rc["font.size"] - 1)
+                if families:
+                    handles = []
+                    for name, syms, color in PT_FAMILIES:
+                        members = [t for t in syms.split() if t in vals]
+                        if not members:
+                            continue
+                        for t in members:
+                            r, c = PT_POSITIONS[t]
+                            ax.add_patch(Rectangle((c + 0.06, nrow - 1 - r + 0.06), 0.88, 0.88, fill=False,
+                                                   edgecolor=color, lw=1.6, zorder=5))
+                        handles.append(Rectangle((0, 0), 1, 1, fill=False, edgecolor=color, lw=1.6, label=name))
+                    ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.0, -0.01), ncol=4,
+                              frameon=False, handlelength=1.2, labelspacing=0.4, columnspacing=1.2)
+                ax.set_xlim(0, ncol)
+                ax.set_ylim(0, nrow)
+                ax.set_aspect("equal")
+                ax.axis("off")
+                sm = plt.cm.ScalarMappable(norm=norm, cmap=cm_)
+                cax = ax.inset_axes([3.2 / ncol, (nrow - 1.9) / nrow, 8.0 / ncol, 0.32 / nrow])
+                cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
+                cb.set_label(label, labelpad=2)
+                cb.ax.tick_params(length=1.5, pad=1)
+                if vmax is not None and max(vals.values(), default=0) > vmax:
+                    cb.ax.set_title(f"> {vmax:g} saturated", fontsize=self.rc["font.size"] - 1, pad=1)
+            if title:
+                fig.suptitle(title)
+            fig.tight_layout(pad=0.3)
         return self._finish(fig, out)
 
-    def _parity_overlay(self, ax, sets, key, kind="scatter", annotate=True):
+    def errors(self, path, out=None, quantities=("E", "F", "V"), shift_energy=None,
+               xyz=None, force_magnitude=True, bins=120, figsize=None):
+        """Error distributions of the run in ``path``: one panel per quantity
+        with the histogram of NEP − DFT on a log count axis, training and
+        validation overlaid in the parity colours and annotated with
+        RMSE / MAE / max, plus a last panel with the force error against the
+        force magnitude.
+
+        ``quantities``: any of ``E F V S``. ``shift_energy`` (``"mean"`` /
+        ``"element"``, the latter needs ``xyz``) removes a reference offset
+        from the predicted energies first — for predictions of a set labelled
+        with other DFT settings. ``force_magnitude=False`` drops the last
+        panel, ``bins`` sets the histogram bins and ``figsize`` (cm) the
+        figure size. Per-element errors have their own figure,
+        :meth:`periodic_table`."""
+        import matplotlib.pyplot as plt
+        splits = [sp for sp in ("train", "test")
+                  if os.path.exists(os.path.join(path, f"energy_{sp}.out"))]
+        if not splits:
+            raise FileNotFoundError(f"no energy_train.out / energy_test.out in {path}")
+        data = {sp: read_outputs(path, sp) for sp in splits}
+        if shift_energy:
+            meta = frame_meta(xyz) if xyz else None
+            for sp in splits:
+                data[sp]["E"]["pred"] = shift_energy_fn(data[sp], shift_energy, meta)
+        qs = [q for q in quantities
+              if any(q in data[sp] and data[sp][q]["mask"].any() for sp in splits)]
+        show_f = bool(force_magnitude) and any("F" in data[sp] for sp in splits)
+        n = len(qs) + (1 if show_f else 0)
+        if n == 0:
+            raise ValueError(f"none of {quantities} is in the outputs of {path}")
+        with plt.rc_context(self.rc):
+            fig, axes = plt.subplots(1, n, figsize=_cm(*(figsize or (5.0 * n, 4.9))),
+                                     constrained_layout=True, squeeze=False)
+            axes = list(axes[0])
+            for ax, q in zip(axes, qs):
+                self._hist_panel(ax, self._sets(data, q), q, bins=bins)
+            if show_f:
+                self._force_vs_magnitude(axes[-1], self._sets(data, "F"))
+            self._label_panels(axes, dx=-26, dy=2)
+        return self._finish(fig, out)
+
+    def _parity_overlay(self, ax, sets, key, kind="scatter", annotate=True, bins=80, cell="hex"):
         """Training and validation points of one quantity in one panel (full
         range, diagonal). ``sets``: ``(label, ref, pred, set_key)`` tuples,
         ``set_key`` in {"train", "valid"}. ``kind="density"`` draws every set
@@ -660,9 +859,9 @@ class NEPPlotter:
                 continue
             color = self.colors[sk]
             if kind == "density":
-                handles[sk] = ax.hexbin(ref, pred, gridsize=110, extent=(lo, hi, lo, hi), mincnt=1,
-                                        bins="log", cmap=self.cmaps[sk], rasterized=True,
-                                        linewidths=0.1, zorder=2 + k)
+                handles[sk] = _density(ax, ref, pred, (lo, hi, lo, hi), self.cmaps[sk], zorder=2 + k,
+                                       bins=bins, cell=cell, cmap_range=self.cmap_range,
+                                       cmap_reverse=self.cmap_reverse)
             else:
                 if len(ref) > self.max_points:
                     sel = self._rng.choice(len(ref), self.max_points, replace=False)
@@ -684,8 +883,7 @@ class NEPPlotter:
                         transform=ax.transAxes, ha=c["ha"], va=c["va"], color=tcolor,
                         fontsize=self.rc["font.size"], linespacing=1.3, zorder=10)
         ax.plot([lo, hi], [lo, hi], "--", color="grey", lw=0.8, zorder=1)
-        ax.set_xlim(lo, hi)
-        ax.set_ylim(lo, hi)
+        _equal_ticks(ax, lo, hi)
         ax.set_aspect("equal", adjustable="box")
         ax.set_xlabel(f"DFT {title.lower()} ({unit})")
         ax.set_ylabel(f"NEP {title.lower()} ({unit})")
@@ -765,9 +963,5 @@ class NEPPlotter:
             if title:
                 fig.suptitle(title)
         return self._finish(fig, out)
-
-def _shift_note(q, mode):
-    return None if (q != "E" or mode is None) else f"shifted ({mode})"
-
 
 shift_energy_fn = shift_energy   # keyword ``shift_energy`` shadows the helper inside methods

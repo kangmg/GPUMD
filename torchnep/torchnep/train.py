@@ -40,14 +40,15 @@ from datetime import datetime
 from typing import List, Dict
 from torch.optim.swa_utils import AveragedModel
 
-from .model import NEPModel, slim_model, gpumd_init_parameters
+from .model import NEPModel, slim_model, slim_config, gpumd_init_parameters
 from .data import (read_xyz, parse_nep_in, valid_split_indices,
                    stratified_split_indices, build_neighbor_list_np,
-                   build_neighbor_list_np_ex, wrap_positions, image_repeats,
+                   build_neighbor_list_np_ex, wrap_positions,
                    cutoff_pair_table, pair_cutoff_np)
 from . import ops
 from . import __version__
 from .predict import predict_from_store
+from ._runtime import ensure_triton_runtime
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +224,84 @@ def format_config_summary(config: dict) -> List[str]:
 # Data store — host-resident, batches streamed to the device
 # ---------------------------------------------------------------------------
 
+def search_neighbors_batched(pos, cell_b, nat, off, rc, dtype):
+    """Batched brute-force neighbor search on the device (the numpy
+    builder's algorithm, vectorised over frames).
+
+    ``pos`` (Ntot, 3) wrapped positions of the batch, ``cell_b`` (B, 3, 3),
+    ``nat`` / ``off`` per-frame atom counts / offsets (host ints).
+    Frames are grouped by size (padding waste bounded by a memory
+    budget); the pair order returned is frame-major, then (i, j, image)
+    — identical to the cached path's order. Returns
+    ``(pair_i, pair_j, rij, d)`` for all pairs within ``rc``;
+    ``rij`` in ``dtype``.
+    """
+    dev = pos.device
+    B = len(nat)
+    inv = torch.linalg.inv(cell_b)                                # (B, 3, 3)
+    # image repeats per frame and direction (as image_repeats(): the
+    # perpendicular plane distance is 1/|inv[:, i]|)
+    nrep = torch.ceil(rc * torch.linalg.norm(inv, dim=1)).to(torch.long)   # (B, 3)
+    nrep_h = nrep.cpu().numpy()
+    nat_a = np.asarray(nat); off_a = np.asarray(off)
+    order = np.argsort(nat_a, kind="stable")
+    budget = 16_000_000 if dev.type != "cpu" else 2_000_000
+    pis, pjs, rijs, fids = [], [], [], []
+    k = 0
+    while k < B:
+        # group of consecutive (size-sorted) frames within the budget
+        g = [order[k]]; k += 1
+        while k < B:
+            cand = g + [order[k]]
+            nmax = int(nat_a[cand].max())
+            srep = (2 * nrep_h[cand].max(axis=0) + 1).prod()
+            if len(cand) * nmax * nmax * srep > budget:
+                break
+            g = cand; k += 1
+        g = np.asarray(g)
+        nmax = int(nat_a[g].max())
+        rmax = nrep_h[g].max(axis=0)
+        ranges = [torch.arange(-int(r), int(r) + 1, device=dev) for r in rmax]
+        shifts_int = torch.stack(torch.meshgrid(*ranges, indexing="ij"),
+                                 dim=-1).reshape(-1, 3)             # (S, 3)
+        zero_shift = (shifts_int == 0).all(dim=1)
+        g_t = torch.as_tensor(g, device=dev)
+        cells = cell_b[g_t]                                          # (G, 3, 3)
+        sc = torch.matmul(shifts_int.to(dtype), cells)               # (G, S, 3)
+        # padded positions (G, nmax, 3)
+        ar = torch.arange(nmax, device=dev)
+        nat_g = torch.as_tensor(nat_a[g], device=dev)
+        off_g = torch.as_tensor(off_a[g], device=dev)
+        amask = ar.unsqueeze(0) < nat_g.unsqueeze(1)                 # (G, nmax)
+        gidx = (off_g.unsqueeze(1) + ar.unsqueeze(0)).clamp_(max=pos.shape[0] - 1)
+        gidx = torch.where(amask, gidx, torch.zeros_like(gidx))
+        pp = pos[gidx]                                               # (G, nmax, 3)
+        disp = (pp[:, None, :, None, :] + sc[:, None, None, :, :]
+                - pp[:, :, None, None, :])                           # (G, N, N, S, 3)
+        dist = torch.linalg.norm(disp, dim=-1)
+        valid = (dist < rc) & (dist > 1e-10)
+        valid &= amask[:, :, None, None] & amask[:, None, :, None]
+        self_pair = torch.eye(nmax, dtype=torch.bool, device=dev)[None, :, :, None] \
+            & zero_shift[None, None, None, :]
+        valid &= ~self_pair
+        nz = valid.nonzero()                                         # (P, 4): g, i, j, s
+        if nz.shape[0] == 0:
+            continue
+        gg, ii, jj, ss = nz.unbind(1)
+        pis.append(off_g[gg] + ii); pjs.append(off_g[gg] + jj)
+        rijs.append(disp[gg, ii, jj, ss]); fids.append(g_t[gg])
+    if not pis:
+        z = torch.zeros(0, dtype=torch.long, device=dev)
+        return z, z.clone(), torch.zeros(0, 3, dtype=dtype, device=dev), \
+            torch.zeros(0, dtype=dtype, device=dev)
+    pi = torch.cat(pis); pj = torch.cat(pjs); rij = torch.cat(rijs)
+    fid = torch.cat(fids)
+    # restore batch frame order (pairs were produced size-sorted)
+    _, perm = torch.sort(fid, stable=True)
+    pi, pj, rij = pi[perm], pj[perm], rij[perm]
+    return pi, pj, rij, torch.linalg.norm(rij, dim=-1)
+
+
 class StreamDataStore:
     """The training data store: host-resident, GPU memory scales with batch
     size only.
@@ -260,7 +339,6 @@ class StreamDataStore:
         self.device = device
         self.dtype = dtype
         self.n = len(structures)
-        self.has_cached_basis = True
         self._pin = device.type == "cuda"
         self.neighbor_mode = neighbor_mode
 
@@ -315,6 +393,9 @@ class StreamDataStore:
         self.has_energy_flag = ["energy" in s for s in structures]
         self.has_forces_flag = ["forces" in s for s in structures]
         self.has_virial_flag = ["virial" in s for s in structures]
+        # per-frame weight of the training objective (weight= in the xyz,
+        # default 1; see data._parse_comment). Reported errors are unweighted.
+        self.weight = [float(s.get("weight", 1.0)) for s in structures]
 
         np_dtype = np.float32 if dtype == torch.float32 else np.float64
         f_parts = []
@@ -362,6 +443,7 @@ class StreamDataStore:
         self._f_flag_t = torch.tensor(self.has_forces_flag, dtype=torch.bool)
         self._v_flag_t = torch.tensor(self.has_virial_flag, dtype=torch.bool)
         self._energy_t = torch.tensor(self.energy, dtype=dtype)
+        self._w_t = torch.tensor(self.weight, dtype=dtype)
         self._nat_t = torch.from_numpy(self._nat)
 
         self.n_energy = sum(self.has_energy_flag)
@@ -487,82 +569,10 @@ class StreamDataStore:
         return (pi[m_r], pj[m_r], rij[m_r]), (pi[m_a], pj[m_a], rij[m_a])
 
     def _search_device(self, pos, cell_b, nat, off):
-        """Batched brute-force neighbor search on the device (the numpy
-        builder's algorithm, vectorised over frames).
-
-        ``pos`` (Ntot, 3) wrapped positions of the batch, ``cell_b`` (B, 3, 3),
-        ``nat`` / ``off`` per-frame atom counts / offsets (host ints).
-        Frames are grouped by size (padding waste bounded by a memory
-        budget); the pair order returned is frame-major, then (i, j, image)
-        — identical to the cached path's order. Returns
-        ``(pair_i, pair_j, rij, d)`` for all pairs within ``max(rc)``.
-        """
-        dev = pos.device
-        rc = max(self._rc_r, self._rc_a)
-        B = len(nat)
-        inv = torch.linalg.inv(cell_b)                                # (B, 3, 3)
-        # image repeats per frame and direction (as image_repeats(): the
-        # perpendicular plane distance is 1/|inv[:, i]|)
-        nrep = torch.ceil(rc * torch.linalg.norm(inv, dim=1)).to(torch.long)   # (B, 3)
-        nrep_h = nrep.cpu().numpy()
-        nat_a = np.asarray(nat); off_a = np.asarray(off)
-        order = np.argsort(nat_a, kind="stable")
-        budget = 16_000_000 if dev.type != "cpu" else 2_000_000
-        pis, pjs, rijs, fids = [], [], [], []
-        k = 0
-        while k < B:
-            # group of consecutive (size-sorted) frames within the budget
-            g = [order[k]]; k += 1
-            while k < B:
-                cand = g + [order[k]]
-                nmax = int(nat_a[cand].max())
-                srep = (2 * nrep_h[cand].max(axis=0) + 1).prod()
-                if len(cand) * nmax * nmax * srep > budget:
-                    break
-                g = cand; k += 1
-            g = np.asarray(g)
-            G = len(g); nmax = int(nat_a[g].max())
-            rmax = nrep_h[g].max(axis=0)
-            ranges = [torch.arange(-int(r), int(r) + 1, device=dev) for r in rmax]
-            shifts_int = torch.stack(torch.meshgrid(*ranges, indexing="ij"),
-                                     dim=-1).reshape(-1, 3)             # (S, 3)
-            S = shifts_int.shape[0]
-            zero_shift = (shifts_int == 0).all(dim=1)
-            g_t = torch.as_tensor(g, device=dev)
-            cells = cell_b[g_t]                                          # (G, 3, 3)
-            sc = torch.matmul(shifts_int.to(self.dtype), cells)          # (G, S, 3)
-            # padded positions (G, nmax, 3)
-            ar = torch.arange(nmax, device=dev)
-            nat_g = torch.as_tensor(nat_a[g], device=dev)
-            off_g = torch.as_tensor(off_a[g], device=dev)
-            amask = ar.unsqueeze(0) < nat_g.unsqueeze(1)                 # (G, nmax)
-            gidx = (off_g.unsqueeze(1) + ar.unsqueeze(0)).clamp_(max=pos.shape[0] - 1)
-            gidx = torch.where(amask, gidx, torch.zeros_like(gidx))
-            pp = pos[gidx]                                               # (G, nmax, 3)
-            disp = (pp[:, None, :, None, :] + sc[:, None, None, :, :]
-                    - pp[:, :, None, None, :])                           # (G, N, N, S, 3)
-            dist = torch.linalg.norm(disp, dim=-1)
-            valid = (dist < rc) & (dist > 1e-10)
-            valid &= amask[:, :, None, None] & amask[:, None, :, None]
-            self_pair = torch.eye(nmax, dtype=torch.bool, device=dev)[None, :, :, None] \
-                & zero_shift[None, None, None, :]
-            valid &= ~self_pair
-            nz = valid.nonzero()                                         # (P, 4): g, i, j, s
-            if nz.shape[0] == 0:
-                continue
-            gg, ii, jj, ss = nz.unbind(1)
-            pis.append(off_g[gg] + ii); pjs.append(off_g[gg] + jj)
-            rijs.append(disp[gg, ii, jj, ss]); fids.append(g_t[gg])
-        if not pis:
-            z = torch.zeros(0, dtype=torch.long, device=dev)
-            return z, z.clone(), torch.zeros(0, 3, dtype=self.dtype, device=dev), \
-                torch.zeros(0, dtype=self.dtype, device=dev)
-        pi = torch.cat(pis); pj = torch.cat(pjs); rij = torch.cat(rijs)
-        fid = torch.cat(fids)
-        # restore batch frame order (pairs were produced size-sorted)
-        _, perm = torch.sort(fid, stable=True)
-        pi, pj, rij = pi[perm], pj[perm], rij[perm]
-        return pi, pj, rij, torch.linalg.norm(rij, dim=-1)
+        """Batched device neighbor search within ``max(rc)``, see
+        :func:`search_neighbors_batched`."""
+        return search_neighbors_batched(pos, cell_b, nat, off,
+                                        max(self._rc_r, self._rc_a), self.dtype)
 
     def scan_max_neighbors(self, batch_size: int = 256):
         """``on_the_fly`` only: run the device search over the whole shard
@@ -687,6 +697,7 @@ class StreamDataStore:
                     out["dev_event"] = ev
         out.update({
             "energy": _stage(self._energy_t[idx_t]),
+            "weight": _stage(self._w_t[idx_t]),
             "natoms": _stage(self._nat_t[idx_t].to(self.dtype)),
             "energy_mask": _stage(self._e_flag_t[idx_t]),
             "forces": _stage(self._cat(self._f_all, idx, self._nat_cum)),
@@ -705,7 +716,7 @@ class StreamDataStore:
         })
         return out
 
-    _COMMON_KEYS = ("atom_types", "struct_idx", "energy", "natoms",
+    _COMMON_KEYS = ("atom_types", "struct_idx", "energy", "weight", "natoms",
                     "energy_mask", "forces", "force_mask", "virial",
                     "virial_mask", "volumes")
     _MODE_KEYS = {
@@ -953,6 +964,8 @@ def _preprocess_one_frame(args):
             s["pair_i_ang"] = s["pair_i_rad"][:n_ang]      # views, no copy
     if "energy" in frame:
         s["energy"] = frame["energy"]
+    if "weight" in frame:
+        s["weight"] = frame["weight"]
     if "forces" in frame:
         s["forces"] = frame["forces"].astype(dtype)
     if "virial" in frame:
@@ -1159,41 +1172,6 @@ def _fmt_gb(b):
     return f"{b / 2**30:.1f} GiB"
 
 
-def host_rss():
-    """(current, peak) resident set size of this process in bytes (Linux
-    /proc; peak from getrusage elsewhere). Zeros when unavailable."""
-    cur = peak = 0
-    try:
-        for line in open("/proc/self/status"):
-            if line.startswith("VmRSS:"):
-                cur = int(line.split()[1]) * 1024
-            elif line.startswith("VmHWM:"):
-                peak = int(line.split()[1]) * 1024
-    except OSError:
-        try:
-            import resource
-            r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            peak = r * (1 if platform.system() == "Darwin" else 1024)
-            cur = peak
-        except Exception:
-            pass
-    return cur, peak
-
-
-def host_mem_line(tag, dist_mod=None, device=None):
-    """Log line with this process's host RSS (now / peak); with a torch
-    distributed process group the min / max over ranks are folded in."""
-    cur, peak = host_rss()
-    s = f"  host memory [{tag}]: RSS {_fmt_gb(cur)} (peak {_fmt_gb(peak)})"
-    if dist_mod is not None and dist_mod.is_initialized():
-        t = torch.tensor([cur, -cur, peak], dtype=torch.float64,
-                         device=device if device is not None else "cpu")
-        dist_mod.all_reduce(t, op=dist_mod.ReduceOp.MAX)
-        s += (f"; over ranks RSS min {_fmt_gb(-t[1].item())} max "
-              f"{_fmt_gb(t[0].item())}, peak max {_fmt_gb(t[2].item())}")
-    return s
-
-
 def compute_max_neighbors(structures):
     """Return (max_NN_radial, max_NN_angular) over all structures.
 
@@ -1291,9 +1269,10 @@ def recompute_b1_shift(raw_model, data_store, batch_size, backend):
     (current) mean per-atom residual, and since the predicted energy already
     contains ``b1`` it is an additive correction
 
-        b1 <- b1 + mean_over_energy_structs(E_pred/Na - E_ref/Na).
+        b1 <- b1 + mean_over_energy_structs(E_pred/Na - E_ref/Na),
 
-    This mirrors GPUMD, which recomputes the energy shift every generation so
+    the mean weighted by the frames' ``weight`` (the optimum of the weighted
+    objective). This mirrors GPUMD, which recomputes the energy shift every generation so
     the energy loss is offset-free and the overall level cannot drift.
     Returns the new b1 value (float).
     """
@@ -1302,7 +1281,7 @@ def recompute_b1_shift(raw_model, data_store, batch_size, backend):
     dev = raw_model.b1.device
     dtype = raw_model.b1.dtype
     num = torch.zeros((), dtype=dtype, device=dev)
-    den = 0
+    den = torch.zeros((), dtype=dtype, device=dev)
     for start in range(0, data_store.n, batch_size):
         end = min(start + batch_size, data_store.n)
         batch = data_store.collate(list(range(start, end)))
@@ -1314,9 +1293,10 @@ def recompute_b1_shift(raw_model, data_store, batch_size, backend):
         e_pa_pred = res["Etot"] / batch["natoms"]
         e_pa_ref = batch["energy"] / batch["natoms"]
         diff = (e_pa_pred - e_pa_ref)[e_mask]
-        num = num + diff.sum()
-        den += int(e_mask.sum().item())
-    if den > 0:
+        w = batch["weight"][e_mask].to(diff.device)
+        num = num + (w * diff).sum()
+        den = den + w.sum()
+    if float(den) > 0:
         raw_model.b1.add_(num / den)
     if was_training:
         raw_model.train()
@@ -1466,9 +1446,7 @@ def _load_checkpoint(path, model, optimizer, lr_scheduler, stage2_scheduler,
     The optimizer state carries the lr of the checkpoint moment — nep.in's
     lr is never re-applied on resume. The scheduler state is restored into
     the scheduler that was active when the checkpoint was written
-    (``in_stage2`` tag; pre-tag checkpoints fall back to the stage-1
-    scheduler, matching the old behaviour). SWA state is restored when both
-    sides have it.
+    (``in_stage2`` tag). SWA state is restored when both sides have it.
 
     Returns a dict with epoch / best_loss / best_true_loss / loss_weights /
     in_stage2.
@@ -1476,15 +1454,9 @@ def _load_checkpoint(path, model, optimizer, lr_scheduler, stage2_scheduler,
     ckpt = torch.load(path, map_location=device, weights_only=False)
     m = model._orig_mod if hasattr(model, "_orig_mod") else model
     m = m.module if hasattr(m, "module") else m
-    model_state = ckpt["model_state"]
-    # Checkpoints written by older DDP runs saved the shim's state_dict,
-    # whose keys carry a uniform "model." prefix — strip it so they load
-    # into a plain NEPModel (new checkpoints always store plain keys).
-    if model_state and all(k.startswith("model.") for k in model_state):
-        model_state = {k[len("model."):]: v for k, v in model_state.items()}
-    m.load_state_dict(model_state)
+    m.load_state_dict(ckpt["model_state"])
     optimizer.load_state_dict(ckpt["optimizer_state"])
-    in_stage2 = ckpt.get("in_stage2", False)
+    in_stage2 = ckpt["in_stage2"]
     target = (stage2_scheduler if (in_stage2 and stage2_scheduler is not None)
               else lr_scheduler)
     if target is not None and "scheduler_state" in ckpt:
@@ -1506,10 +1478,10 @@ def _load_checkpoint(path, model, optimizer, lr_scheduler, stage2_scheduler,
         "best_true_loss": ckpt.get("best_true_loss", float("inf")),
         "loss_weights": ckpt.get("loss_weights"),
         "in_stage2": in_stage2,
-        "run_seed": ckpt.get("run_seed"),
+        "run_seed": ckpt["run_seed"],
         "best_valid_loss": ckpt.get("best_valid_loss", float("inf")),
         "valid_info": ckpt.get("valid_info"),
-        "start_stage2": ckpt.get("start_stage2"),
+        "start_stage2": ckpt["start_stage2"],
     }
 
 
@@ -1546,19 +1518,23 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
 
     Mirrors the training-epoch accumulation exactly (same masks, same
     per-sample units), but forward-only on one fixed set of weights.
-    Returns (sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v, sum_e_resid) so
-    callers can finish the per-sample averaging themselves — the DDP path
-    all-reduces these numbers across ranks first, which makes the aggregated
-    loss EXACTLY the full-dataset value (a sum of per-shard sums), identical
-    to the single-GPU result. ``sum_ls`` is the stress squared-error sum in
-    (eV/Å³)² (same normalisation as the train-loop accumulator).
-    ``sum_e_resid`` (Σ signed per-atom energy residual) lets the caller solve
-    the exact optimal energy offset b1 for these frozen weights in this same
-    pass: δ = sum_e_resid / n_e, and the offset-corrected energy MSE is
-    sum_le/n_e − δ².
+    Returns 12 sums so callers can finish the averaging
+    themselves (``_loss_from_sums``) — the DDP path all-reduces them across
+    ranks first, which makes the aggregated loss EXACTLY the full-dataset
+    value (a sum of per-shard sums), identical to the single-GPU result.
+
+    - ``sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v``: unweighted squared
+      errors and label counts — the reported RMSEs (``sum_ls`` is the stress
+      squared-error sum in (eV/Å³)², same normalisation as the train loop).
+    - ``sum_e_resid, sum_w_e``: Σ w·r and Σ w of the per-atom energy
+      residual r, for the exact optimal energy offset of these frozen
+      weights: δ = sum_e_resid / sum_w_e.
+    - ``wsum_le, wsum_lf, wsum_lv``: the frame-weighted squared errors of
+      the objective (averaged over the same label counts).
     """
     sum_le = sum_lf = sum_lv = sum_ls = 0.0
-    sum_e_resid = 0.0      # Σ signed per-atom energy residual (for exact b1)
+    sum_e_resid = sum_w_e = 0.0      # Σ w·r, Σ w (for the exact b1)
+    wsum_le = wsum_lf = wsum_lv = 0.0
     n_e = n_f = n_v = 0
 
     was_training = raw_model.training
@@ -1591,15 +1567,21 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
                     e_pa_pred = result["Etot"] / batch["natoms"]
                     e_pa_ref = batch["energy"] / batch["natoms"]
                     diff_e = e_pa_pred[e_mask] - e_pa_ref[e_mask]
+                    w_e = batch["weight"][e_mask]
                     sum_le += (diff_e ** 2).sum().item()
-                    sum_e_resid += diff_e.sum().item()
+                    wsum_le += (w_e * diff_e ** 2).sum().item()
+                    sum_e_resid += (w_e * diff_e).sum().item()
+                    sum_w_e += w_e.sum().item()
                     n_e += int(e_mask.sum().item())
 
                 if has_forces:
                     f_mask = batch["force_mask"]
                     if f_mask.any():
                         f_diff = result["forces"][f_mask] - batch["forces"][f_mask]
-                        sum_lf += (f_diff ** 2).mean(dim=1).sum().item()
+                        w_f = batch["weight"][batch["struct_idx"]][f_mask]
+                        f_err = (f_diff ** 2).mean(dim=1)
+                        sum_lf += f_err.sum().item()
+                        wsum_lf += (w_f * f_err).sum().item()
                         n_f += int(f_mask.sum().item())
 
                 if (has_virial and "virial" in result
@@ -1616,7 +1598,10 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
                         v_pred6 = v_sys[:, _VIRIAL_6]
                         v_ref6 = batch["virial"][:, _VIRIAL_6]
                         v_diff = (v_pred6[v_mask] - v_ref6[v_mask]) / na
-                        sum_lv += (v_diff ** 2).mean(dim=1).sum().item()
+                        w_v = batch["weight"][v_mask]
+                        v_err = (v_diff ** 2).mean(dim=1)
+                        sum_lv += v_err.sum().item()
+                        wsum_lv += (w_v * v_err).sum().item()
                         # Stress (eV/A**3) = virial_per_atom * natoms / V.
                         s_scale = (batch["natoms"][v_mask]
                                    / batch["volumes"][v_mask]).unsqueeze(-1)
@@ -1627,7 +1612,34 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
         if was_training:
             raw_model.train()
 
-    return sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v, sum_e_resid
+    return (sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v, sum_e_resid, sum_w_e,
+            wsum_le, wsum_lf, wsum_lv)
+
+
+def _loss_from_sums(sums, pref_e, pref_f, pref_v, solve_b1=False):
+    """Objective, energy offset and reported errors from the (possibly
+    all-reduced) sums of ``_accumulate_true_loss_sums``.
+
+    The objective averages the frame-weighted squared errors over the labels
+    (a frame with weight w counts about like w copies). With ``solve_b1`` its
+    energy term is taken at the exact optimal
+    offset ``b1 + delta``, delta = Σ w·r / Σ w, whose weighted mean square is
+    Σ w·r² / n − delta²·(Σ w / n). The RMSEs are the unweighted physical
+    errors at the current b1.
+
+    Returns (loss, delta, rmse_e, rmse_f, rmse_v, rmse_stress_gpa).
+    """
+    from .constants import EV_PER_A3_TO_GPa
+    (sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v, sum_e_resid, sum_w_e,
+     wsum_le, wsum_lf, wsum_lv) = sums
+    delta = sum_e_resid / sum_w_e if solve_b1 and sum_w_e > 0 else 0.0
+    ne = max(n_e, 1)
+    # Clamp tiny negatives from float round-off.
+    mse_e = max(0.0, wsum_le / ne - delta * delta * (sum_w_e / ne))
+    loss = (pref_e * mse_e + pref_f * (wsum_lf / max(n_f, 1))
+            + pref_v * (wsum_lv / max(n_v, 1)))
+    return (loss, delta, np.sqrt(sum_le / max(n_e, 1)), np.sqrt(sum_lf / max(n_f, 1)),
+            np.sqrt(sum_lv / max(n_v, 1)), np.sqrt(sum_ls / max(n_v, 1)) * EV_PER_A3_TO_GPa)
 
 
 def _evaluate_true_loss(data_store, batch_size, raw_model,
@@ -1640,32 +1652,39 @@ def _evaluate_true_loss(data_store, batch_size, raw_model,
     decide whether a candidate epoch really is the best model (see the
     best-save block in the epoch loop).
 
-    Side effect: sets the exact optimal energy offset ``b1`` for these frozen
-    weights (δ = sum_e_resid / n_e) so the evaluated loss and the saved model
-    agree. This is what keeps nep_best ≤ nep_final: every candidate (the final
-    epoch always among them) is judged AND saved with its own exact b1.
+    The loss is that of the exact optimal energy offset for these frozen
+    weights, ``b1 + delta`` (see ``_loss_from_sums``). ``b1`` itself is left
+    alone: the caller saves the candidate under ``_b1_shifted(raw_model,
+    delta)``, so every candidate (the final epoch always among them) is judged
+    AND saved with its own exact b1 — which keeps nep_best <= nep_final —
+    while training continues from the same b1 whether or not an epoch was
+    evaluated (a run extended from its checkpoint then retraces the longer
+    run exactly).
 
-    Returns (true_loss, rmse_e, rmse_f, rmse_v) — energy terms offset-corrected.
+    Returns (true_loss, delta).
     """
     has_forces = data_store.has_forces and pref_f > 0
     has_virial = data_store.has_virial and pref_v > 0
-    sum_le, sum_lf, sum_lv, _sum_ls, n_e, n_f, n_v, sum_e_resid = \
-        _accumulate_true_loss_sums(
-            data_store, batch_size, raw_model,
-            compute_props, compute_props_cached,
-            use_autograd_forces, backend, has_forces, has_virial, dtype, dev)
-    # Exact optimal b1 for these frozen weights, solved from this same pass.
-    delta = sum_e_resid / n_e if n_e > 0 else 0.0
-    if n_e > 0:
+    sums = _accumulate_true_loss_sums(
+        data_store, batch_size, raw_model, compute_props, compute_props_cached,
+        use_autograd_forces, backend, has_forces, has_virial, dtype, dev)
+    true_loss, delta = _loss_from_sums(sums, pref_e, pref_f, pref_v, solve_b1=True)[:2]
+    return true_loss, delta
+
+
+@contextlib.contextmanager
+def _b1_shifted(raw_model, delta):
+    """``b1 + delta`` inside the block (to save a model with its exact energy
+    offset), the untouched ``b1`` afterwards — restored by value, since
+    ``(b1 + delta) - delta`` need not round back to ``b1``."""
+    saved = raw_model.b1.detach().clone()
+    with torch.no_grad():
+        raw_model.b1.add_(delta)
+    try:
+        yield
+    finally:
         with torch.no_grad():
-            raw_model.b1.add_(delta)
-    # Offset-corrected energy MSE = Var(residual) = E[r²] − δ². Clamp tiny
-    # negatives from float round-off.
-    mse_e = max(0.0, sum_le / max(n_e, 1) - delta * delta)
-    mse_f = sum_lf / max(n_f, 1)
-    mse_v = sum_lv / max(n_v, 1)
-    true_loss = pref_e * mse_e + pref_f * mse_f + pref_v * mse_v
-    return true_loss, np.sqrt(mse_e), np.sqrt(mse_f), np.sqrt(mse_v)
+            raw_model.b1.copy_(saved)
 
 
 def _evaluate_valid_loss(valid_store, batch_size, raw_model,
@@ -1678,25 +1697,18 @@ def _evaluate_valid_loss(valid_store, batch_size, raw_model,
     offset is fitted on training data only (the analytical b1 update in the
     epoch loop) — re-fitting it on validation energies would leak validation
     information into the saved model. Energy MSE is therefore the plain
-    residual mean square with the current (train-fitted) b1.
+    residual mean square with the current (train-fitted) b1. The loss is
+    frame-weighted like the training objective, the RMSEs are not.
 
     Returns (valid_loss, rmse_e, rmse_f, rmse_v, rmse_stress_gpa).
     """
-    from .constants import EV_PER_A3_TO_GPa
     has_forces = valid_store.has_forces and pref_f > 0
     has_virial = valid_store.has_virial and pref_v > 0
-    sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v, _ = \
-        _accumulate_true_loss_sums(
-            valid_store, batch_size, raw_model,
-            compute_props, compute_props_cached,
-            use_autograd_forces, backend, has_forces, has_virial, dtype, dev)
-    mse_e = sum_le / max(n_e, 1)
-    mse_f = sum_lf / max(n_f, 1)
-    mse_v = sum_lv / max(n_v, 1)
-    mse_s = sum_ls / max(n_v, 1)
-    valid_loss = pref_e * mse_e + pref_f * mse_f + pref_v * mse_v
-    return (valid_loss, np.sqrt(mse_e), np.sqrt(mse_f), np.sqrt(mse_v),
-            np.sqrt(mse_s) * EV_PER_A3_TO_GPa)
+    sums = _accumulate_true_loss_sums(
+        valid_store, batch_size, raw_model, compute_props, compute_props_cached,
+        use_autograd_forces, backend, has_forces, has_virial, dtype, dev)
+    valid_loss, _, *rmse = _loss_from_sums(sums, pref_e, pref_f, pref_v)
+    return (valid_loss, *rmse)
 
 
 def _quiet_compile_logs():
@@ -1746,15 +1758,25 @@ def _maybe_enable_tf32(dev, dtype, log):
             log("  TF32 matmul: enabled (TORCHNEP_TF32=1)")
 
 
+def _metric_dtype(dev):
+    """dtype of the per-epoch metric accumulators kept on the device: float64,
+    except on MPS, which has no float64. float32 still counts exactly up to
+    2**24 force components per epoch, far beyond what trains on a laptop."""
+    return torch.float32 if dev.type == "mps" else torch.float64
+
+
 def _compile_check(dev):
     """Decide whether torch.compile can be used; never raises.
 
     Returns (ok: bool, msg: str). The CUDA backend (TorchInductor) lowers to
-    Triton kernels, so Triton must be importable — this is the usual failure
-    mode on a cluster compute node. On CPU, Inductor uses the C++ backend and
-    needs no Triton. ``msg`` is a short reason when ``ok`` is False, so callers
-    can log a warning and fall back to eager instead of crashing mid-training.
+    Triton kernels, so Triton must be importable AND able to build its C
+    launcher, and Inductor also builds C++ for the CPU parts of a graph —
+    compute nodes without a compiler are the usual failure mode on a cluster.
+    On CPU, Inductor uses the C++ backend and needs no Triton. ``msg`` is a
+    short reason when ``ok`` is False, so callers can log a warning and fall
+    back to eager instead of crashing mid-training.
     """
+    from ._runtime import cxx_compiler_found, triton_runtime_ok
     if not hasattr(torch, "compile"):
         return False, "torch.compile is unavailable in this PyTorch build"
     if dev.type == "cuda":
@@ -1763,12 +1785,13 @@ def _compile_check(dev):
             return False, ("Triton not found (the CUDA TorchInductor backend "
                            "needs it) — install triton, or set "
                            "use_compile=False to silence this")
-    else:
-        # CPU Inductor generates and builds C++ — needs a compiler.
-        import shutil
-        if not any(shutil.which(c) for c in ("g++", "clang++", "c++")):
-            return False, ("no C++ compiler found (the CPU TorchInductor "
-                           "backend needs one) — falling back to eager")
+        ok, reason = triton_runtime_ok()
+        if not ok:
+            return False, (f"Triton cannot launch kernels ({reason}) — load a "
+                           "compiler or set CC/CXX")
+    if not cxx_compiler_found():
+        return False, ("no C++ compiler found (TorchInductor builds C++; set "
+                       "CXX or load a compiler) — falling back to eager")
     return True, ""
 
 
@@ -1842,8 +1865,9 @@ def train_nep(
         checkpoint.pt if present.
     checkpoint_interval : save checkpoint.pt every N epochs.
     prediction_interval : every N epochs, run predict_from_store with the
-        current nep_best weights and overwrite {energy,force,virial}_train.out
-        in output_dir — lets you watch the parity-plot converge live.
+        current-epoch weights and overwrite {energy,force,virial}_train.out
+        in output_dir — lets you watch the parity-plot converge live. The
+        end-of-training predict overwrites them with the nep_best.txt model.
         Set to 0 or a negative value to disable.
     finetune_from : path to an existing .pt or nep.txt to load weights from
         (weights only — a NEW training starts from them: epoch 1, nep.in lr,
@@ -1924,10 +1948,16 @@ def train_nep(
         _log(line)
     _log(f"Precision: {precision}")
     _maybe_enable_tf32(dev, dtype, _log)
+    ensure_triton_runtime(dev, _log)     # before the first CUDA kernel, see torchnep/_runtime.py
     _log("")
 
     # ---- Config (all hyperparameters from nep.in) -----------------------
     orig_config = parse_nep_in(config_file)
+    if orig_config.get("charge_mode", 0) != 0:
+        raise ValueError(
+            f"nep.in requests charge model ({orig_config.get('model')!r}); "
+            "use torchnep.qnep for qNEP mode 2 training instead of train_nep."
+        )
     for line in format_config_summary(orig_config):
         _log(line)
     _log("")
@@ -2057,9 +2087,7 @@ def train_nep(
         removed = [t for t in orig_config["type_names"] if t not in keep]
         if removed:
             _slim_keep = keep
-            config = dict(orig_config)
-            config["type_names"] = keep
-            config["num_types"] = len(keep)
+            config = slim_config(orig_config, keep)
             _log(f"  slim_types: {orig_config['type_names']} -> {keep} "
                  f"(removing: {removed})")
         else:
@@ -2187,9 +2215,11 @@ def train_nep(
         _log(f"  {sum(p.numel() for p in model.parameters())} parameters, "
              f"dim={model.dim}, b1={model.b1.item():.4f}")
     else:
-        mean_epa = np.mean([data_store.energy[i] / data_store.natoms[i]
-                            for i in range(data_store.n)
-                            if data_store.has_energy_flag[i]])
+        # frame-weighted mean energy per atom
+        e_idx = [i for i in range(data_store.n) if data_store.has_energy_flag[i]]
+        epa = np.array([data_store.energy[i] / data_store.natoms[i] for i in e_idx])
+        w_e = np.array([data_store.weight[i] for i in e_idx])
+        mean_epa = np.average(epa, weights=w_e)
         with torch.no_grad():
             model.b1.fill_(-mean_epa)
         _log(f"  {sum(p.numel() for p in model.parameters())} parameters, "
@@ -2307,9 +2337,6 @@ def train_nep(
     lr_scheduler = _make_lr_scheduler(
         optimizer, lr_scheduler_mode, scheduler_factor,
         scheduler_patience, stop_lr)
-
-    def _loss_fn(pred, ref):
-        return torch.mean((pred - ref) ** 2)
 
     swa_model = None
     stage2_scheduler = None
@@ -2455,9 +2482,13 @@ def train_nep(
                    and getattr(optimizer, "_step_supports_amp_scaling",
                                False))
 
+    # Exact b1 shift of the last epoch's frozen-weight evaluation (no
+    # validation set only), for nep_final; None when that epoch was not evaluated.
+    final_b1_delta = None
     try:
         for epoch in range(start_epoch, num_epochs + 1):
             t_epoch = time.time()
+            final_b1_delta = None
             model.train()
 
             # Per-epoch frame-level shuffle (i.i.d. minibatches). Seeded by
@@ -2473,7 +2504,7 @@ def train_nep(
             # pipeline (the CPU must run a full step ahead of the GPU for
             # the streamed collate + kernel launches to hide).
             # Layout: [sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v, resid]
-            acc = torch.zeros(8, dtype=torch.float64, device=dev)
+            acc = torch.zeros(12, dtype=_metric_dtype(dev), device=dev)
             max_gn_t = torch.zeros((), dtype=dtype, device=dev)
             n_bad_t = torch.zeros((), dtype=dtype, device=dev)
 
@@ -2577,22 +2608,34 @@ def train_nep(
                 # AFTER the one unavoidable sync (the grad-norm guard), where
                 # the reads are free. Same math as the old masked-select
                 # form: sum(d^2 * mask) / sum(mask) == mean over selected.
+                # Frame weights: every squared error counts w times, the mean
+                # still runs over the labels (w = 1 everywhere gives exactly
+                # the unweighted loss); the m_* metrics stay unweighted, the
+                # m_w* ones feed the epoch's objective.
                 m_le = m_resid = m_lf = m_lv = m_ls = None
+                m_we = m_wle = m_wlf = m_wlv = None
+                fw = batch["weight"]
                 if batch["has_e"]:
                     emf = batch["energy_mask"].to(dtype)
+                    ew = fw * emf
                     ne_b = emf.sum()
                     de = (e_pa_pred - e_pa_ref) * emf
-                    loss = loss + cur_pref_e * ((de ** 2).sum() / ne_b)
                     m_le = (de ** 2).sum()
-                    # Signed residual for the analytical b1 update (folded
+                    m_wle = (ew * de ** 2).sum()
+                    loss = loss + cur_pref_e * (m_wle / ne_b)
+                    # Weighted residual for the analytical b1 update (folded
                     # into this pass — no extra forward).
-                    m_resid = de.sum()
+                    m_resid = (ew * de).sum()
+                    m_we = ew.sum()
 
                 if has_forces and batch["has_f"]:
                     fmf = batch["force_mask"].to(dtype).unsqueeze(-1)
+                    aw = fw[batch["struct_idx"]].unsqueeze(-1) * fmf
                     nf_b = fmf.sum()
                     df = (result["forces"] - batch["forces"]) * fmf
-                    loss = loss + cur_pref_f * ((df ** 2).sum() / (3.0 * nf_b))
+                    s_wf = (aw * df ** 2).sum()
+                    loss = loss + cur_pref_f * (s_wf / (3.0 * nf_b))
+                    m_wlf = s_wf / 3.0
                     m_lf = (df ** 2).sum() / 3.0
 
                 if (has_virial and "virial" in result and batch["has_v"]
@@ -2612,7 +2655,10 @@ def train_nep(
                     v_ref_pa = batch["virial"][:, _VIRIAL_6] / na
                     v_pred_pa = _v_pred_pa(result)
                     dv = (v_pred_pa - v_ref_pa) * vmf
-                    loss = loss + cur_pref_v * ((dv ** 2).sum() / (6.0 * nv_b))
+                    vw = fw.unsqueeze(-1) * vmf
+                    s_wv = (vw * dv ** 2).sum()
+                    loss = loss + cur_pref_v * (s_wv / (6.0 * nv_b))
+                    m_wlv = s_wv / 6.0
                     m_lv = (dv ** 2).sum() / 6.0
                     # Stress RMSE (eV/A**3): convert the same diff using
                     # per-frame (natoms/volume). Sign cancels under MSE.
@@ -2643,7 +2689,9 @@ def train_nep(
                     # still averages the (unchanged) weights, and that
                     # step's metrics are excluded via the same flag.
                     bad = (~torch.isfinite(gn_t)).to(dtype)
-                    optimizer.found_inf = bad
+                    # fused Adam takes a float32 flag whatever the parameter
+                    # dtype (a float64 one fails in every float64 run)
+                    optimizer.found_inf = bad.to(torch.float32)
                     optimizer.step()
                     n_bad_t += bad
                     ok_f = (1.0 - bad).to(torch.float64)
@@ -2651,6 +2699,7 @@ def train_nep(
                     gn = float(gn_t)
                     if not np.isfinite(gn):
                         optimizer.zero_grad(set_to_none=True)
+                        n_bad_t += 1
                         continue
                     optimizer.step()
                     ok_f = 1.0
@@ -2662,19 +2711,23 @@ def train_nep(
                 # Device-side metric accumulation — one fused add per step,
                 # fetched once per epoch. Bad steps contribute zero via ok_f
                 # (consistently for sums AND counts).
-                zero64 = acc.new_zeros(())
+                zero_acc = acc.new_zeros(())
                 acc += ok_f * torch.stack([
-                    m_le.double() if m_le is not None else zero64,
-                    m_lf.double() if m_lf is not None else zero64,
-                    m_lv.double() if m_lv is not None else zero64,
-                    m_ls.double() if m_ls is not None else zero64,
-                    (batch["energy_mask"].sum().double()
-                     if m_le is not None else zero64),
-                    (batch["force_mask"].sum().double()
-                     if m_lf is not None else zero64),
-                    (batch["virial_mask"].sum().double()
-                     if m_lv is not None else zero64),
-                    m_resid.double() if m_resid is not None else zero64,
+                    m_le.to(acc.dtype) if m_le is not None else zero_acc,
+                    m_lf.to(acc.dtype) if m_lf is not None else zero_acc,
+                    m_lv.to(acc.dtype) if m_lv is not None else zero_acc,
+                    m_ls.to(acc.dtype) if m_ls is not None else zero_acc,
+                    (batch["energy_mask"].sum().to(acc.dtype)
+                     if m_le is not None else zero_acc),
+                    (batch["force_mask"].sum().to(acc.dtype)
+                     if m_lf is not None else zero_acc),
+                    (batch["virial_mask"].sum().to(acc.dtype)
+                     if m_lv is not None else zero_acc),
+                    m_resid.to(acc.dtype) if m_resid is not None else zero_acc,
+                    m_we.to(acc.dtype) if m_we is not None else zero_acc,
+                    m_wle.to(acc.dtype) if m_wle is not None else zero_acc,
+                    m_wlf.to(acc.dtype) if m_wlf is not None else zero_acc,
+                    m_wlv.to(acc.dtype) if m_wlv is not None else zero_acc,
                 ])
                 max_gn_t = torch.maximum(
                     max_gn_t, torch.nan_to_num(gn_t, 0.0, 0.0, 0.0))
@@ -2687,7 +2740,7 @@ def train_nep(
             # One epoch-level fetch of every device accumulator (the only
             # metric sync of the epoch).
             (sum_le, sum_lf, sum_lv, sum_ls, n_e_f, n_f_f, n_v_f,
-             sum_e_resid) = acc.tolist()
+             sum_e_resid, sum_w_e, wsum_le, wsum_lf, wsum_lv) = acc.tolist()
             sum_e_structs = int(round(n_e_f))
             sum_f_atoms = int(round(n_f_f))
             sum_v_structs = int(round(n_v_f))
@@ -2698,24 +2751,29 @@ def train_nep(
                      f"(non-finite gradient norm)")
 
             # Analytical b1 (GPUMD-style), folded into the training pass: b1
-            # absorbs this epoch's mean per-atom energy residual. Updated AFTER
-            # the batch loop but BEFORE the best-model eval / nep_best save, so
-            # the saved weights and offset stay consistent. ``b1`` is not a
-            # gradient parameter (see the optimizer exclusion above).
-            if sum_e_structs > 0:
+            # absorbs this epoch's weighted mean per-atom energy residual
+            # (Σ w·r / Σ w — the optimum of the weighted objective). Updated
+            # AFTER the batch loop but BEFORE the best-model eval / nep_best
+            # save, so the saved weights and offset stay consistent. ``b1`` is
+            # not a gradient parameter (see the optimizer exclusion above).
+            if sum_w_e > 0:
                 with torch.no_grad():
-                    raw_model.b1.add_(sum_e_resid / sum_e_structs)
+                    raw_model.b1.add_(sum_e_resid / sum_w_e)
 
             # Per-sample (not per-batch) averaging so avg_loss is self-
-            # consistent with rmse_{e,f,v}: avg_loss == \Sigma pref_X * MSE_X
-            # where each MSE_X aggregates over all samples in the epoch.
+            # consistent with the epoch: avg_loss == \Sigma pref_X * MSE_X
+            # where each MSE_X aggregates over all samples in the epoch —
+            # frame-weighted like the objective; the RMSEs are unweighted.
             from .constants import EV_PER_A3_TO_GPa
             mse_e = sum_le / max(sum_e_structs, 1)
             mse_f = sum_lf / max(sum_f_atoms, 1) if sum_lf > 0 else 0.0
             mse_v = sum_lv / max(sum_v_structs, 1) if sum_lv > 0 else 0.0
             mse_s = sum_ls / max(sum_v_structs, 1) if sum_ls > 0 else 0.0
-            avg_loss = (cur_pref_e * mse_e + cur_pref_f * mse_f
-                        + cur_pref_v * mse_v)
+            wmse_e = wsum_le / max(sum_e_structs, 1)
+            wmse_f = wsum_lf / max(sum_f_atoms, 1) if wsum_lf > 0 else 0.0
+            wmse_v = wsum_lv / max(sum_v_structs, 1) if wsum_lv > 0 else 0.0
+            avg_loss = (cur_pref_e * wmse_e + cur_pref_f * wmse_f
+                        + cur_pref_v * wmse_v)
             # Output units: eV/atom (E, V), eV/A (F), GPa (stress).
             rmse_e = np.sqrt(mse_e)
             rmse_f = np.sqrt(mse_f)
@@ -2842,14 +2900,15 @@ def train_nep(
                 if new_min:
                     _save_best()
             elif new_min or epoch == num_epochs or stop_now:
-                t_loss, _te, _tf, _tv = _evaluate_true_loss(
+                t_loss, final_b1_delta = _evaluate_true_loss(
                     data_store, batch_size, raw_model,
                     compute_props, compute_props_cached,
                     use_autograd_forces, train_backend,
                     cur_pref_e, cur_pref_f, cur_pref_v, dtype, dev)
                 if t_loss < best_true_loss:
                     best_true_loss = t_loss
-                    _save_best()
+                    with _b1_shifted(raw_model, final_b1_delta):
+                        _save_best()
 
             if epoch % checkpoint_interval == 0 or epoch == num_epochs or stop_now:
                 _save_checkpoint(
@@ -2871,7 +2930,7 @@ def train_nep(
             # the screen average covers weights that were still improving
             # throughout the epoch).
             # Skip on the final epoch — the end-of-training predict (below)
-            # immediately overwrites these files with the final-epoch result.
+            # immediately overwrites these files with the nep_best result.
             if (prediction_interval > 0
                     and epoch % prediction_interval == 0
                     and epoch != num_epochs):
@@ -2906,14 +2965,20 @@ def train_nep(
         if loss_log is not None:
             loss_log.close()
 
-    # Final-epoch model (what the current weights actually are). b1 is already
-    # exact for these weights: the final epoch (epoch == num_epochs) always
-    # runs the best-model eval, which solves and sets the optimal b1. Do NOT
-    # recompute it here — that would give nep_final a different (lower-loss) b1
-    # than the value the best-model comparison used, which could make nep_final
-    # beat the saved nep_best.
-    raw_model.save_nep_txt(os.path.join(output_dir, "nep_final.txt"),
-                           max_NN_rad, max_NN_ang)
+    # Final-epoch model (what the current weights actually are). Without a
+    # validation set it is saved with the exact b1 of the final epoch's
+    # best-model eval — the value that comparison used, so nep_final cannot
+    # beat nep_best. A run that ended without that eval (resumed with no
+    # epochs left, or stopped early before the evaluated last third) solves
+    # it here from the same pass. With a validation set, b1 is the
+    # train-fitted one, as for nep_best.
+    if valid_store is None and final_b1_delta is None:
+        final_b1_delta = _evaluate_true_loss(
+            data_store, batch_size, raw_model, compute_props, compute_props_cached,
+            use_autograd_forces, train_backend, 1.0, 1.0, 1.0, dtype, dev)[-1]
+    with _b1_shifted(raw_model, final_b1_delta or 0.0):
+        raw_model.save_nep_txt(os.path.join(output_dir, "nep_final.txt"),
+                               max_NN_rad, max_NN_ang)
     # SWA-averaged model (only when user opted in and stage 2 ran).
     if swa_model is not None and int(swa_model.n_averaged) == 0:
         _log("SWA window never reached (run ended before swa_start) — "
@@ -2948,16 +3013,26 @@ def train_nep(
         _log(f"\nDone. Best loss: {best_loss:.6e}")
     _log(f"Training time: {int(h):02d}:{int(m_):02d}:{s:04.1f}")
 
-    # End-of-training predict reuses the in-memory data_store (no xyz re-read)
-    # and the final-epoch weights in raw_model (no model-file round-trip).
-    _log("\nRunning prediction on training set (final-epoch model)...")
+    # End-of-training predict with the BEST model: the *_train.out / *_test.out
+    # files then describe nep_best.txt — the model people actually use — so
+    # the parity plots need no separate prediction run. Reuses the in-memory
+    # data_store (no xyz re-read); nep_final.txt keeps the last-epoch weights.
+    best_path = os.path.join(output_dir, "nep_best.txt")
+    if os.path.exists(best_path):
+        raw_model.load_weights_from_nep_txt(best_path)
+        _log("\nRunning final prediction (nep_best.txt)...")
+    else:
+        _log("\nRunning final prediction (final-epoch model, "
+             "no nep_best.txt found)...")
     pred_t0 = time.time()
     predict_from_store(raw_model, data_store, output_dir,
-                       batch_size=batch_size, verbose=False)
+                       batch_size=batch_size, verbose=False,
+                       metrics_log=_log, metrics_title="Training set")
     if valid_store is not None:
         predict_from_store(raw_model, valid_store, output_dir,
                            batch_size=batch_size,
-                           verbose=False, suffix="test")
+                           verbose=False, suffix="test",
+                           metrics_log=_log, metrics_title="Validation set")
     _log(f"  Prediction time: {time.time() - pred_t0:.1f}s")
 
     total_time = time.time() - total_t0

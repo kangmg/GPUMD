@@ -30,8 +30,8 @@ def _tiny_model(seed: int) -> QNEPModel:
     return QNEPModel(
         QNEPConfig(
             type_names=("H", "O"),
-            cutoff_radial=2.5,
-            cutoff_angular=2.5,
+            cutoff_radial=3.0,
+            cutoff_angular=3.0,
             n_max_radial=0,
             n_max_angular=0,
             basis_size_radial=1,
@@ -86,9 +86,9 @@ def _new_run_arguments(train_path: Path, validation_path: Path, output_dir: Path
         "--seed",
         "19",
         "--cutoff-radial",
-        "2.5",
+        "3.0",
         "--cutoff-angular",
-        "2.5",
+        "3.0",
         "--n-max-radial",
         "0",
         "--n-max-angular",
