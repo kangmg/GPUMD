@@ -4,6 +4,24 @@
 Bibliography
 ************
 
+.. [Aristoff2014]
+   | David Aristoff, Tony Lelièvre, and Gideon Simpson
+   | *The parallel replica method for simulating long trajectories of Markov chains*
+   | Applied Mathematics Research eXpress **2014**, 332–352 (2014)
+   | DOI: `10.1093/amrx/abu005 <https://doi.org/10.1093/amrx/abu005>`_
+
+.. [Baskes1992]
+   | M. I. Baskes
+   | *Modified embedded-atom potentials for cubic materials and impurities*
+   | Phys. Rev. B **46**, 2727 (1992)
+   | DOI: `10.1103/PhysRevB.46.2727 <https://doi.org/10.1103/PhysRevB.46.2727>`_
+
+.. [Berger2026]
+   | Ethan Berger, Tobias Hainer, Tobias Möslinger, Paul Erhart, and Julia Wiktor
+   | *Stability of Polarons and Oxygen Vacancies in BiVO₄ Revealed by Machine-Learning-Driven Simulations*
+   | PRX Energy **5**, 033004 (2026)
+   | DOI: `10.1103/xwxv-6s55 <https://doi.org/10.1103/xwxv-6s55>`_
+
 .. [Bernetti2020]
    | Mattia Bernetti and Giovanni Bussi
    | *Pressure control using stochastic cell rescaling*
@@ -46,6 +64,12 @@ Bibliography
    | J. Chem. Phys. **133**, 124104 (2010)
    | DOI: `10.1063/1.3489925 <https://doi.org/10.1063/1.3489925>`_
 
+.. [Coleman2013]
+   | S. P. Coleman, D. E. Spearot, and L. Capolungo
+   | *Virtual diffraction analysis of Ni [0 1 0] symmetric tilt grain boundaries*
+   | Modelling Simul. Mater. Sci. Eng. **21**, 055020 (2013)
+   | DOI: `10.1088/0965-0393/21/5/055020 <https://doi.org/10.1088/0965-0393/21/5/055020>`_
+
 .. [Craig2004]
    | Ian R. Craig and David E. Manolopoulos
    | *Quantum statistics and classical mechanics: Real time correlation functions from ring polymer molecular dynamics*
@@ -57,6 +81,12 @@ Bibliography
    | *Extended Finnis–Sinclair potential for bcc and fcc metals and alloys*
    | J. Phys.: Condens. Matter **18**, 4527 (2006)
    | DOI: `10.1088/0953-8984/18/19/008 <https://doi.org/10.1088/0953-8984/18/19/008>`_
+
+.. [Deserno1998]
+   | Markus Deserno and Christian Holm
+   | *How to mesh up Ewald sums. II. An accurate error estimate for the particle–particle–particle-mesh algorithm*
+   | J. Chem. Phys. **109**, 7694 (1998)
+   | DOI: `10.1063/1.477415 <https://doi.org/10.1063/1.477415>`_
 
 .. [Drautz2019]
    | Ralf Drautz
@@ -87,12 +117,6 @@ Bibliography
    | *Homogeneous nonequilibrium molecular dynamics method for heat transport and spectral decomposition with many-body potentials*
    | Phys. Rev. B **99**, 064308 (2019)
    | DOI: `10.1103/PhysRevB.99.064308 <https://doi.org/10.1103/PhysRevB.99.064308>`_
-
-.. [Fan2020]
-   | Zheyong Fan, Yanzhou Wang, Xiaokun Gu, Ping Qian, Yanjing Su, and Tapio Ala-Nissila
-   | *A minimal Tersoff potential for diamond silicon with improved descriptions of elastic and phonon transport properties*
-   | J. Phys.: Condens. Matter **32**, 135901 (2020)
-   | DOI: `10.1088/1361-648X/ab5c5f <https://doi.org/10.1088/1361-648X/ab5c5f>`_
 
 .. [Fan2021]
    | Zheyong Fan, Zezhu Zeng, Cunzhi Zhang, Yanzhou Wang, Keke Song, Haikuan Dong, Yue Chen, and Tapio Ala-Nissila
@@ -154,11 +178,23 @@ Bibliography
    | Computational Materials Science **175**, 109584 (2020)
    | DOI: `10.1016/j.commatsci.2020.109584 <https://doi.org/10.1016/j.commatsci.2020.109584>`_
 
+.. [Hainer2025]
+   | Tobias Hainer, Ethan Berger, Esmée Berger, Olof Hildeberg, Paul Erhart, and Julia Wiktor
+   | *Thermal Stabilization of Defect Charge States and Finite-Temperature Charge Transition Levels*
+   | arXiv:2512.15463 (2025)
+   | DOI: `10.48550/arXiv.2512.15463 <https://doi.org/10.48550/arXiv.2512.15463>`_
+
 .. [Hoover1996]
    | William G. Hoover and Brad Lee Holian
    | *Kinetic moments method for the canonical ensemble distribution*
    | Physics Letters A, **211**, 253-257 (1996)
    | DOI: `10.1016/0375-9601(95)00973-6 <https://doi.org/10.1016/0375-9601(95)00973-6>`
+
+.. [Lee2000]
+   | B.-J. Lee and M. I. Baskes
+   | *Second nearest-neighbor modified embedded-atom-method potential*
+   | Phys. Rev. B **62**, 8564 (2000)
+   | DOI: `10.1103/PhysRevB.62.8564 <https://doi.org/10.1103/PhysRevB.62.8564>`_
 
 .. [Leimkuhler2013]
    | Benedict Leimkuhler and Charles Matthews
@@ -190,6 +226,12 @@ Bibliography
    | *Phase stability in the Fe–Ni system: Investigation by first-principles calculations and atomistic simulations*
    | Acta Materialia **53**, 4029 (2005)
    | DOI: `10.1016/j.actamat.2005.05.001 <https://doi.org/10.1016/j.actamat.2005.05.001>`
+
+.. [MoeiniArdakani2021]
+   | S. Sina Moeini-Ardakani, S. Mohadeseh Taheri-Mousavi, and Ju Li
+   | *Highly efficient parallel grand canonical simulations of interstitial-driven diffusion-deformation processes*
+   | Modelling Simul. Mater. Sci. Eng. **29**, 055018 (2021)
+   | DOI: `10.1088/1361-651X/ac01b9 <https://doi.org/10.1088/1361-651X/ac01b9>`_
 
 .. [Parrinello1981]
    | M. Parrinello and A. Rahman
@@ -252,6 +294,12 @@ Bibliography
    | Journal of Chemical Theory and Computation **20**, 2088-2097 (2024)
    | DOI: `10.1021/acs.jctc.3c01254 <https://doi.org/10.1021/acs.jctc.3c01254>`_
 
+.. [Sugita1999]
+   | Yuji Sugita and Yuko Okamoto
+   | *Replica-exchange molecular dynamics method for protein folding*
+   | Chemical Physics Letters **314**, 141–151 (1999)
+   | DOI: `10.1016/S0009-2614(99)01123-9 <https://doi.org/10.1016/S0009-2614(99)01123-9>`_
+
 .. [Tersoff1988]
    | Jerry Tersoff
    | *New empirical approach for the structure and energy of covalent systems*
@@ -268,6 +316,18 @@ Bibliography
    | Mark E. Tuckerman
    | *Statistical Mechanics: Theory and Molecular Simulation (Oxford Graduate Texts)*
    | 1st Edition, Oxford University Press (2010)
+
+.. [Voter1998]
+   | Arthur F. Voter
+   | *Parallel replica method for dynamics of infrequent events*
+   | Phys. Rev. B **57**, R13985 (1998)
+   | DOI: `10.1103/PhysRevB.57.R13985 <https://doi.org/10.1103/PhysRevB.57.R13985>`_
+
+.. [Waasmaier1995]
+   | D. Waasmaier and A. Kirfel
+   | *New analytical scattering-factor functions for free atoms and ions*
+   | Acta Cryst. A **51**, 416–431 (1995)
+   | DOI: `10.1107/S0108767394013292 <https://doi.org/10.1107/S0108767394013292>`_
 
 .. [Zhou2004]
    | X. W. Zhou, R. A. Johnson, and H. N. G. Wadley
@@ -298,6 +358,12 @@ Bibliography
    | npj Computational Materials **11**, 80 (2025)
    | DOI: `10.1038/s41524-025-01577-7 <https://doi.org/10.1038/s41524-025-01577-7>`_
 
+.. [Yeh1999]
+   | In-Chul Yeh and Max L. Berkowitz
+   | *Ewald summation for systems with slab geometry*
+   | J. Chem. Phys. **111**, 3155-3162 (1999)
+   | DOI: `10.1063/1.479595 <https://doi.org/10.1063/1.479595>`_
+
 .. [Podryabinkin2023]
    | Evgeny Podryabinkin, Kamil Garifullin, Alexander Shapeev, and Ivan Novikov
    | *MLIP-3: Active learning on atomic environments with moment tensor potentials*
@@ -309,6 +375,12 @@ Bibliography
    | *Active learning strategies for atomic cluster expansion models*
    | Phys. Rev. M **7**, 043801 (2023)
    | DOI: `10.1103/PhysRevMaterials.7.043801 <https://doi.org/10.1103/PhysRevMaterials.7.043801>`_
+
+.. [Okabe2001]
+   | Tsuneyasu Okabe, Masaaki Kawata, Yuko Okamoto, and Masuhiro Mikami
+   | *Replica-exchange Monte Carlo method for the isobaric–isothermal ensemble*
+   | Chemical Physics Letters **335**, 435–439 (2001)
+   | DOI: `10.1016/S0009-2614(01)00055-0 <https://doi.org/10.1016/S0009-2614(01)00055-0>`_
 
 .. [Ouyang2018]
    | Wengen Ouyang, Davide Mandelli, Michael Urbakh, and Oded Hod

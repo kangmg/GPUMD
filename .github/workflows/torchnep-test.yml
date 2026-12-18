@@ -8,22 +8,24 @@ on:
   pull_request:
     paths:
       - 'torchnep/**'
-      - 'tests_pytest/fixtures/models/qnep_mode2_*.txt'
-      - 'tests_pytest/fixtures/structures/water-nat63-from-md.xyz'
-      - 'tests_pytest/fixtures/structures/BaTiO3-nat40-rattled.xyz'
+      - 'tests/pytest/fixtures/models/qnep_mode2_*.txt'
+      - 'tests/pytest/fixtures/structures/water-nat63-from-md.xyz'
+      - 'tests/pytest/fixtures/structures/BaTiO3-nat40-rattled.xyz'
+      - 'potentials/nep/nep_model_converter.py'
       - 'src/force/ewald.cu'
-      - 'src/force/nep_charge.cu'
+      - 'src/force/nep_charge/**'
       - 'src/utilities/nep_utilities.cuh'
       - '.github/workflows/torchnep-test.yml'
   push:
     branches: [master]
     paths:
       - 'torchnep/**'
-      - 'tests_pytest/fixtures/models/qnep_mode2_*.txt'
-      - 'tests_pytest/fixtures/structures/water-nat63-from-md.xyz'
-      - 'tests_pytest/fixtures/structures/BaTiO3-nat40-rattled.xyz'
+      - 'tests/pytest/fixtures/models/qnep_mode2_*.txt'
+      - 'tests/pytest/fixtures/structures/water-nat63-from-md.xyz'
+      - 'tests/pytest/fixtures/structures/BaTiO3-nat40-rattled.xyz'
+      - 'potentials/nep/nep_model_converter.py'
       - 'src/force/ewald.cu'
-      - 'src/force/nep_charge.cu'
+      - 'src/force/nep_charge/**'
       - 'src/utilities/nep_utilities.cuh'
       - '.github/workflows/torchnep-test.yml'
 

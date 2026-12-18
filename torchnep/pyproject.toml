@@ -33,7 +33,18 @@ torch = ["torch>=2.0", "numpy>=1.20"]
 ase = ["ase>=3.22"]
 plot = ["matplotlib>=3.5", "polars>=0.20"]
 all = ["ase>=3.22", "matplotlib>=3.5", "polars>=0.20"]
-dev = ["pytest", "ase>=3.22", "matplotlib>=3.5", "polars>=0.20"]
+dev = ["pytest", "pytest-xdist", "pytest-cov", "coverage>=7.10", "ruff", "ase>=3.22", "matplotlib>=3.5", "polars>=0.20"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+ignore = ["E702", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]
+"benchmarks/*" = ["E402"]
 
 [tool.pytest.ini_options]
 

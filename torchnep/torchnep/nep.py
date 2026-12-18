@@ -29,7 +29,9 @@ from typing import Dict
 from .constants import ELEMENTS, COVALENT_RADIUS, C3B, C4B, C5B, C4B2
 from .data import cutoff_pair_table
 from .neighbor import build_neighbor_list, CellList
+from .nep_format import parse_nep_txt
 from . import ops
+from ._runtime import ensure_triton_runtime
 
 
 def _available_memory_bytes(device: torch.device) -> int:
@@ -93,6 +95,7 @@ class NEPCalculator:
     def __init__(self, model_file: str, dtype=torch.float64, device="cpu"):
         self.dtype = dtype
         self.device = torch.device(device)
+        ensure_triton_runtime(self.device)   # no-op off CUDA; see torchnep/_runtime.py
         self._load_model(model_file)
 
     def cutoff_args(self):
@@ -103,34 +106,25 @@ class NEPCalculator:
         return self.rc_radial_pair, self.rc_angular_pair
 
     def _load_model(self, path: str):
-        with open(path) as f:
-            lines = f.readlines()
+        parsed = parse_nep_txt(path)
+        if parsed.model_name != "nep":
+            raise ValueError(
+                f"{path}: NEPCalculator only supports model 'nep', got {parsed.model_name!r}"
+            )
 
-        idx = 0
-
-        # Line 1: version and types
-        header = lines[idx].split()
-        version_str = header[0]  # "nep4", "nep4_zbl", etc.
-        self.has_zbl = "zbl" in version_str
-        self.num_types = int(header[1])
-        self.type_names = header[2 : 2 + self.num_types]
+        self.format_version = parsed.format_version
+        self.has_zbl = parsed.has_zbl
+        self.num_types = parsed.num_types
+        self.type_names = list(parsed.type_names)
         # Real atomic numbers (Z = 1 for H, 6 for C, ...). ELEMENTS is
         # 0-indexed, so we add 1. ZBL uses these directly (Z*Z', Z^0.23).
         self.atomic_numbers = [ELEMENTS.index(n) + 1 for n in self.type_names]
-        idx += 1
 
-        # ZBL line
         if self.has_zbl:
-            parts = lines[idx].split()
-            self.zbl_rc_inner = float(parts[1])
-            self.zbl_rc_outer = float(parts[2])
-            self.zbl_typewise_factor = float(parts[3]) if len(parts) > 3 else None
-            # "zbl 0 0": flexible ZBL, per-pair table after the q_scaler
-            self.zbl_flexible = (self.zbl_rc_inner == 0.0 and self.zbl_rc_outer == 0.0)
-            if self.zbl_flexible:
-                self.zbl_typewise_factor = None
-            idx += 1
-
+            self.zbl_rc_inner = parsed.zbl_rc_inner
+            self.zbl_rc_outer = parsed.zbl_rc_outer
+            self.zbl_typewise_factor = parsed.zbl_typewise_factor
+            self.zbl_flexible = parsed.zbl_flexible
             if self.zbl_typewise_factor is not None:
                 # Per-type cutoffs. COVALENT_RADIUS is 0-indexed (H at 0),
                 # while self.atomic_numbers holds real Z (H=1), hence z-1.
@@ -145,57 +139,34 @@ class NEPCalculator:
             self.zbl_typewise_factor = None
             self.zbl_flexible = False
 
-        # Cutoff line: "cutoff rR rA MN_R MN_A" or, per species (GPUMD),
-        # "cutoff rR1 rA1 ... rRn rAn MN_R MN_A" (2 * num_types + 3 tokens):
-        # the pair cutoff is the mean of the two species' values.
-        parts = lines[idx].split()
-        vals = [float(x) for x in parts[1:]]
-        if len(vals) == 2 * self.num_types + 2 and self.num_types > 1:
-            self.rc_radial_per_type = vals[0:2 * self.num_types:2]
-            self.rc_angular_per_type = vals[1:2 * self.num_types:2]
-        elif len(vals) >= 2:
+        if parsed.rc_radial_per_type is None:
             self.rc_radial_per_type = self.rc_angular_per_type = None
-        else:
-            raise ValueError(f"{path}: malformed cutoff line {lines[idx]!r}")
-        if self.rc_radial_per_type is None:
-            self.rc_radial, self.rc_angular = vals[0], vals[1]
+            self.rc_radial, self.rc_angular = parsed.rc_radial, parsed.rc_angular
             self.rc_radial_pair = self.rc_angular_pair = None
         else:
-            self.rc_radial = max(self.rc_radial_per_type)
-            self.rc_angular = max(self.rc_angular_per_type)
+            self.rc_radial_per_type = list(parsed.rc_radial_per_type)
+            self.rc_angular_per_type = list(parsed.rc_angular_per_type)
+            self.rc_radial = parsed.rc_radial
+            self.rc_angular = parsed.rc_angular
             self.rc_radial_pair = torch.tensor(
                 cutoff_pair_table(self.rc_radial_per_type),
                 dtype=self.dtype, device=self.device)
             self.rc_angular_pair = torch.tensor(
                 cutoff_pair_table(self.rc_angular_per_type),
                 dtype=self.dtype, device=self.device)
-        idx += 1
 
-        # n_max, basis_size, l_max
-        parts = lines[idx].split()
-        self.n_max_radial = int(parts[1])
-        self.n_max_angular = int(parts[2])
-        idx += 1
-
-        parts = lines[idx].split()
-        self.basis_size_radial = int(parts[1])
-        self.basis_size_angular = int(parts[2])
-        idx += 1
-
-        parts = lines[idx].split()
-        self.l_max_3b   = int(parts[1])
-        self.has_q_222  = 1 if (len(parts) > 2 and int(parts[2]) > 0) else 0
-        self.has_q_1111 = 1 if (len(parts) > 3 and int(parts[3]) > 0) else 0
-        self.has_q_112  = 1 if (len(parts) > 4 and int(parts[4]) > 0) else 0
-        self.has_q_123  = 1 if (len(parts) > 5 and int(parts[5]) > 0) else 0
-        self.has_q_233  = 1 if (len(parts) > 6 and int(parts[6]) > 0) else 0
-        self.has_q_134  = 1 if (len(parts) > 7 and int(parts[7]) > 0) else 0
-        idx += 1
-
-        # ANN
-        parts = lines[idx].split()
-        self.num_neurons = int(parts[1])
-        idx += 1
+        self.n_max_radial = parsed.n_max_radial
+        self.n_max_angular = parsed.n_max_angular
+        self.basis_size_radial = parsed.basis_size_radial
+        self.basis_size_angular = parsed.basis_size_angular
+        self.l_max_3b   = parsed.l_max_3b
+        self.has_q_222  = parsed.has_q_222
+        self.has_q_1111 = parsed.has_q_1111
+        self.has_q_112  = parsed.has_q_112
+        self.has_q_123  = parsed.has_q_123
+        self.has_q_233  = parsed.has_q_233
+        self.has_q_134  = parsed.has_q_134
+        self.num_neurons = parsed.num_neurons
 
         # Descriptor dimension — order must match GPUMD save layout:
         # radial -> 3-body -> q_222 -> q_1111 -> q_112 -> q_123 -> q_233 -> q_134.
@@ -208,15 +179,14 @@ class NEPCalculator:
         self.dim_angular_123  = n_ap1 if self.has_q_123  else 0
         self.dim_angular_233  = n_ap1 if self.has_q_233  else 0
         self.dim_angular_134  = n_ap1 if self.has_q_134  else 0
-        self.dim = (self.dim_radial + self.dim_angular_3b +
-                    self.dim_angular_4b + self.dim_angular_5b +
-                    self.dim_angular_112 +
-                    self.dim_angular_123 + self.dim_angular_233 +
-                    self.dim_angular_134)
+        self.dim = parsed.dim
         self.num_lm = sum(2 * ll + 1 for ll in range(1, self.l_max_3b + 1))
 
-        # Parse data
-        data = [float(l) for l in lines[idx:] if l.strip()]
+        # Per-type energy reference (format_version 1; zeros for legacy NEP4)
+        self.energy_reference = torch.tensor(
+            parsed.energy_reference, dtype=self.dtype, device=self.device)
+
+        data = parsed.parameters
         di = 0
         n = self.num_neurons
         d = self.dim
@@ -224,34 +194,32 @@ class NEPCalculator:
         # Per-type NN weights
         self.w0, self.b0, self.w1 = [], [], []
         for t in range(self.num_types):
-            w0 = np.array(data[di:di + n * d]).reshape(n, d)
+            w0 = data[di:di + n * d].reshape(n, d)
             di += n * d
-            b0 = np.array(data[di:di + n])
+            b0 = data[di:di + n]
             di += n
-            w1 = np.array(data[di:di + n])
+            w1 = data[di:di + n]
             di += n
             self.w0.append(torch.tensor(w0, dtype=self.dtype, device=self.device))
             self.b0.append(torch.tensor(b0, dtype=self.dtype, device=self.device))
             self.w1.append(torch.tensor(w1, dtype=self.dtype, device=self.device))
 
         # Common output bias
-        self.b1 = torch.tensor(data[di], dtype=self.dtype, device=self.device)
+        self.b1 = torch.tensor(float(data[di]), dtype=self.dtype, device=self.device)
         di += 1
 
-        # c parameters
+        # c parameters (parsed.parameters is normalized to legacy (n+1, b+1, nt, nt) order)
         nt2 = self.num_types ** 2
         c2_size = (self.n_max_radial + 1) * (self.basis_size_radial + 1) * nt2
-        c2 = np.array(data[di:di + c2_size]).reshape(
+        c2 = data[di:di + c2_size].reshape(
             self.n_max_radial + 1, self.basis_size_radial + 1,
             self.num_types, self.num_types)
-        # save_nep_txt stores c2 transposed as (n_max+1, basis+1, nt, nt);
-        # ops.compute_descriptors expects (nt, nt, n_max+1, basis+1).
         self.c2 = torch.tensor(c2, dtype=self.dtype, device=self.device).permute(2, 3, 0, 1).contiguous()
         di += c2_size
 
         if self.l_max_3b > 0:
             c3_size = (self.n_max_angular + 1) * (self.basis_size_angular + 1) * nt2
-            c3 = np.array(data[di:di + c3_size]).reshape(
+            c3 = data[di:di + c3_size].reshape(
                 self.n_max_angular + 1, self.basis_size_angular + 1,
                 self.num_types, self.num_types)
             self.c3 = torch.tensor(c3, dtype=self.dtype, device=self.device).permute(2, 3, 0, 1).contiguous()
@@ -259,8 +227,7 @@ class NEPCalculator:
 
         # q_scaler
         self.q_scaler = torch.tensor(
-            data[di:di + self.dim], dtype=self.dtype, device=self.device)
-        di += self.dim
+            parsed.q_scaler, dtype=self.dtype, device=self.device)
 
         # flexible ZBL table (GPUMD zbl.in order: 1-1, 1-2, ..., n-n; each
         # row rc_inner rc_outer a1..a8) -> per-type-pair tables
@@ -269,8 +236,9 @@ class NEPCalculator:
             from .data import zbl_pair_index
             T = self.num_types
             n_pairs = T * (T + 1) // 2
-            tab = np.array(data[di:di + 10 * n_pairs]).reshape(n_pairs, 10)
-            di += 10 * n_pairs
+            if parsed.zbl_parameters is None or len(parsed.zbl_parameters) != 10 * n_pairs:
+                raise ValueError(f"{path}: missing or malformed flexible ZBL table")
+            tab = parsed.zbl_parameters.reshape(n_pairs, 10)
             rc_i = np.zeros((T, T)); rc_o = np.zeros((T, T)); phi = np.zeros((T, T, 8))
             for t1 in range(T):
                 for t2 in range(T):
@@ -366,6 +334,7 @@ class NEPCalculator:
         Ei_nep = ops.apply_ann(q_scaled, atom_types, self.num_types,
                                self.w0, self.b0, self.w1, self.b1,
                                self.dtype, self.device)
+        Ei_nep = Ei_nep + self.energy_reference[atom_types]
 
         # ZBL repulsive correction (depends only on angular pairs)
         Ei_zbl = None
@@ -477,7 +446,7 @@ class NEPCalculator:
             Fp[mask] = (self.w1[t] * tanh_der) @ self.w0[t]
 
         Fp = Fp * self.q_scaler
-        Ei = Ei - self.b1
+        Ei = Ei - self.b1 + self.energy_reference[batch["atom_types"]]
 
         # ZBL correction (energy + forces/virial via local autograd on rij_ang).
         # enable_grad: predict_dataset wraps this call in torch.no_grad(),
@@ -669,6 +638,8 @@ class NEPCalculator:
             warnings.warn("torch.compile is unsupported on MPS; running eager.",
                           RuntimeWarning)
             compile = False
+        if compile and not ensure_triton_runtime(self.device):
+            compile = False     # Triton cannot run here; already warned when the calculator was built
         if compile:
             # bmm backend is compile-friendly (no per-type Python loop). Compile
             # once and cache on the instance so MD steps reuse the dynamic graph.

@@ -23,8 +23,8 @@ def _model(seed: int) -> QNEPModel:
     return QNEPModel(
         QNEPConfig(
             type_names=("H", "O"),
-            cutoff_radial=2.5,
-            cutoff_angular=2.5,
+            cutoff_radial=3.0,
+            cutoff_angular=3.0,
             n_max_radial=0,
             n_max_angular=0,
             basis_size_radial=1,

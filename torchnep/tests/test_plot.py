@@ -69,6 +69,34 @@ def test_readers_and_shift(tmp_path):
     assert stage2_epoch(tmp_path) == 15          # nep.in: stage2 1, epoch 30
 
 
+def test_gpumd_fixed_width_outputs_and_exact_element_shift(tmp_path, monkeypatch):
+    """GPUMD pads its *_train.out columns with runs of spaces: they must read
+    like TorchNEP's single-space files, with and without polars. An energy
+    offset that is a sum of per-element constants is removed exactly by
+    shift_energy="element"."""
+    _write_run(tmp_path)
+    ref = read_outputs(tmp_path, "train")
+    gpumd = tmp_path / "gpumd"
+    gpumd.mkdir()
+    for name in ("energy", "force", "virial", "stress"):
+        t = np.loadtxt(tmp_path / f"{name}_train.out")
+        np.savetxt(gpumd / f"{name}_train.out", t, fmt="%15.8f")
+    for polars in (True, False):
+        if not polars:
+            import sys
+            monkeypatch.setitem(sys.modules, "polars", None)
+        d = read_outputs(gpumd, "train")
+        for q in ("E", "F", "V", "S"):
+            np.testing.assert_allclose(d[q]["ref"], ref[q]["ref"], atol=1e-8)
+    natoms, species, ct = frame_meta(tmp_path / "data.xyz")
+    offset = {"Cr": 0.37, "Ni": -1.21}                         # eV per atom of each element
+    d = {"E": {"ref": ref["E"]["ref"],
+               "pred": ref["E"]["ref"] + np.array([sum(offset[e] for e in s) for s in species]) / natoms}}
+    np.testing.assert_allclose(shift_energy(d, "element", (natoms, species, ct)), d["E"]["ref"], atol=1e-12)
+    with pytest.raises(ValueError, match="None, 'mean' or 'element'"):
+        shift_energy(d, "median")
+
+
 def test_all_figures(tmp_path):
     _write_run(tmp_path)
     p = NEPPlotter(font=None, dpi=60)          # no font lookup: CI runners have no Arial
@@ -80,10 +108,25 @@ def test_all_figures(tmp_path):
         p.parity(tmp_path, kind=kind, margins=True, out=tmp_path / f"pred_{kind}.png")
     p.parity(tmp_path, quantities=("E", "F", "V", "S"), shift_energy="element",
              xyz=tmp_path / "data.xyz", out=tmp_path / "shift.png")
+    from torchnep.plot import exclude_frames
+    d = exclude_frames(read_outputs(tmp_path, "train"), [0, 5], [8] * 40)
+    assert len(d["E"]["ref"]) == 38 and len(d["F"]["ref"]) == 38 * 8 and d["V"]["mask"].sum() == 32   # frames 0, 5 carried no virial
+    p.parity(tmp_path, kind="density", exclude=[0, 5], xyz=tmp_path / "data.xyz", out=tmp_path / "excl.png")
     p.loss(tmp_path / "loss.out", out=tmp_path / "loss.png")
-    p.errors(tmp_path, xyz=tmp_path / "data.xyz", out=tmp_path / "errors.png")
+    fig = p.errors(tmp_path, out=tmp_path / "errors.png")
+    assert len(fig.axes) == 4            # E / F / V histograms + force error vs magnitude
+    fig = p.errors(tmp_path, quantities=("E", "S"), force_magnitude=False,
+                   shift_energy="element", xyz=tmp_path / "data.xyz",
+                   out=tmp_path / "errors2.png")
+    assert len(fig.axes) == 2
+    fig = p.periodic_table(path=tmp_path, xyz=tmp_path / "data.xyz", out=tmp_path / "ptable.png")
+    assert len(fig.axes) >= 2                                          # E and F tables
+    from torchnep.plot import element_errors
+    err = element_errors(tmp_path, tmp_path / "data.xyz")
+    assert set(err["F"]) == {"Cr", "Ni"} and err["n_atoms"]["Ni"] == 40 * 3
+    p.periodic_table(values={"x": {"Fe": 1.0, "Cu": 2.5}}, vmax=2.0, families=True, out=tmp_path / "ptable2.png")
     for name in ("dash", "dash_density", "parity_scatter", "parity_density", "pred_scatter",
-                 "pred_density", "shift", "loss", "errors"):
+                 "pred_density", "shift", "excl", "loss", "errors", "errors2", "ptable", "ptable2"):
         assert (tmp_path / f"{name}.png").stat().st_size > 1000
 
 
@@ -103,3 +146,17 @@ def test_train_only_no_stress_and_options(tmp_path):
     assert len(fig.axes) == 3
     with pytest.raises(TypeError):
         p.dashboard()                                                # path is required
+
+
+def test_density_colormap_direction(tmp_path):
+    """cmap_reverse=True (default): the sparsest cell takes the dark end of the
+    range; False: the usual direction. cmap_range order does not matter."""
+    from matplotlib import colormaps
+    _write_run(tmp_path)
+    blues = colormaps["Blues"]
+    for rev, rng, sparse_at in ((True, (0.1, 0.9), 0.9), (False, (0.1, 0.9), 0.1), (True, (0.9, 0.1), 0.9)):
+        p = NEPPlotter(dpi=60, cmap_reverse=rev, cmap_range=rng)
+        fig = p.parity(tmp_path, kind="density", quantities=["E"])
+        coll = [c for c in fig.axes[0].collections if c.get_array() is not None][0]
+        np.testing.assert_allclose(coll.get_cmap()(0.0), blues(sparse_at))
+    p.parity(tmp_path, kind="density", cell="square", out=tmp_path / "square.png")

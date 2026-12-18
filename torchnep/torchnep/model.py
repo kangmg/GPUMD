@@ -29,7 +29,7 @@ from .constants import (
     ELEMENTS, C3B, C4B, C5B, C4B2, COVALENT_RADIUS, ZBL_PARA,
 )
 from . import ops
-from .data import zbl_pair_index, cutoff_pair_table
+from .data import zbl_pair_index, cutoff_pair_table, validate_cutoffs
 
 
 class FittingNet(nn.Module):
@@ -65,6 +65,7 @@ class NEPModel(nn.Module):
 
     def __init__(self, config: dict):
         super().__init__()
+        validate_cutoffs(config, where="NEPModel config")
         self.num_types = config["num_types"]
         self.type_names = config["type_names"]
         # Cutoffs: rc_radial / rc_angular are the LARGEST values (neighbor
@@ -137,12 +138,15 @@ class NEPModel(nn.Module):
                 self.set_flexible_zbl(config["zbl_flexible"])
             elif tw is not None:
                 # COVALENT_RADIUS is 0-indexed, atomic_numbers is real Z -> z-1.
+                # float64 like the pair tables below (a float32 default here
+                # rounded the cutoffs of float64 models to float32).
                 rc_i = [tw * COVALENT_RADIUS[z - 1] for z in atomic_numbers]
-                self.register_buffer("zbl_rc_inner_per_type", torch.tensor(rc_i))
+                self.register_buffer("zbl_rc_inner_per_type",
+                                     torch.tensor(rc_i, dtype=torch.float64))
                 self.register_buffer("zbl_rc_outer_per_type",
-                                     torch.tensor([2.0 * r for r in rc_i]))
+                                     torch.tensor([2.0 * r for r in rc_i], dtype=torch.float64))
                 self.zbl_rc_inner = min(rc_i)
-                self.zbl_rc_outer = max(2.0 * r for r in rc_i)
+                self.zbl_rc_outer = self.zbl        # GPUMD caps the per-pair cutoff at the zbl value
                 self.zbl_typewise_factor = tw
             else:
                 self.zbl_rc_inner = self.zbl / 2.0
@@ -163,9 +167,9 @@ class NEPModel(nn.Module):
             if tw is not None:
                 # NEP_CPU typewise convention: rc_outer per pair is
                 # min((cov_i + cov_j) * factor, global rc_outer), rc_inner 0.
-                # Built FROM the registered per-type buffer (float32-rounded)
-                # so the table matches the eager compute_zbl path bit-for-bit.
-                rt = self.zbl_rc_outer_per_type.to(torch.float64)
+                # Built FROM the registered per-type buffer so the table
+                # matches the eager compute_zbl path bit-for-bit.
+                rt = self.zbl_rc_outer_per_type
                 rc_o_pair = torch.clamp(0.5 * (rt.view(-1, 1) + rt.view(1, -1)),
                                         max=self.zbl_rc_outer)
                 rc_i_pair = torch.zeros_like(rc_o_pair)
@@ -221,13 +225,41 @@ class NEPModel(nn.Module):
         ])
         # One shared output bias (GPUMD convention: single common b1)
         self.b1 = nn.Parameter(torch.tensor(0.0))
+        # Per-type energy reference (GPUMD format_version 1; non-persistent so
+        # strict=True loading of legacy state_dicts stays unaffected)
+        self.register_buffer(
+            "energy_reference",
+            torch.zeros(self.num_types, dtype=torch.float64),
+            persistent=False,
+        )
 
         # q_scaler (computed from data, not learned)
         self.register_buffer("q_scaler", torch.ones(self.dim))
-        self.register_buffer("_c3b", torch.tensor(C3B[:self.num_lm]))
-        self.register_buffer("_c4b", torch.tensor(C4B))
-        self.register_buffer("_c5b", torch.tensor(C5B))
-        self.register_buffer("_c4b2", torch.tensor(C4B2))
+        # float64 (the module-level .to(dtype) casts them): a float32 default
+        # here rounded the coefficients of float64 models to float32.
+        self.register_buffer("_c3b", torch.tensor(C3B[:self.num_lm], dtype=torch.float64))
+        self.register_buffer("_c4b", torch.tensor(C4B, dtype=torch.float64))
+        self.register_buffer("_c5b", torch.tensor(C5B, dtype=torch.float64))
+        self.register_buffer("_c4b2", torch.tensor(C4B2, dtype=torch.float64))
+        self.register_load_state_dict_post_hook(NEPModel._restore_constants)
+
+    @staticmethod
+    def _restore_constants(module, incompatible_keys):
+        """The coefficient tables and the typewise ZBL radii are constants of
+        the architecture, not trained state: re-fill them after a load, so a
+        checkpoint written while they were float32 (up to 1.0.7a2) does not
+        bring the rounding back into a float64 model."""
+        with torch.no_grad():
+            for name, src in (("_c3b", C3B[:module.num_lm]), ("_c4b", C4B),
+                              ("_c5b", C5B), ("_c4b2", C4B2)):
+                getattr(module, name).copy_(torch.tensor(src, dtype=torch.float64))
+            if (getattr(module, "zbl_typewise_factor", None) is not None
+                    and hasattr(module, "zbl_rc_inner_per_type")):
+                rc_i = torch.tensor([module.zbl_typewise_factor * COVALENT_RADIUS[z - 1]
+                                     for z in module.atomic_numbers.tolist()],
+                                    dtype=torch.float64)
+                module.zbl_rc_inner_per_type.copy_(rc_i)
+                module.zbl_rc_outer_per_type.copy_(2.0 * rc_i)
 
     def cutoff_args(self):
         """``(rc_radial, rc_angular)`` as the basis functions take them: the
@@ -283,7 +315,7 @@ class NEPModel(nn.Module):
             else:
                 dummy_accum = dummy_accum + net(dummy_q).sum()
         Ei = Ei + dummy_accum * 0.0
-        return Ei - self.b1
+        return Ei - self.b1 + self.energy_reference[atom_types]
 
     def compute_properties(self, rij_rad, rij_ang, pi_rad, pj_rad,
                            pi_ang, pj_ang, atom_types, N,
@@ -440,7 +472,7 @@ class NEPModel(nn.Module):
             Fp = torch.bmm(W0, (W1 * (1.0 - h * h)).unsqueeze(-1)).squeeze(-1)
 
         Fp = Fp * self.q_scaler  # absorb q_scaler into Fp
-        Ei = Ei - self.b1  # subtract shared output bias
+        Ei = Ei - self.b1 + self.energy_reference[at]  # shared bias + format_version 1 ref
 
         # ZBL — branch-free table variant, fully inside the compiled graph
         # (energy over all angular pairs; fc is exactly zero beyond the
@@ -504,7 +536,6 @@ class NEPModel(nn.Module):
         """
         dtype = self.q_scaler.dtype
         device = self.q_scaler.device
-        N = batch["N"]
 
         core = core_fn if core_fn is not None else self._cached_core
         Ei, forces, virial = core(batch, need_forces=need_forces,
@@ -521,7 +552,7 @@ class NEPModel(nn.Module):
         return result
 
     def load_weights_from_nep_txt(self, path: str):
-        """Load trainable weights from a GPUMD nep.txt file into this model.
+        """Load trainable weights from a GPUMD nep.txt file (legacy NEP4 or format_version 1).
 
         The model architecture (num_types, neuron, n_max, basis_size, l_max)
         must match the nep.txt file exactly.  The q_scaler is loaded too and
@@ -533,23 +564,14 @@ class NEPModel(nn.Module):
             model.load_weights_from_nep_txt("pretrained/nep.txt")
             # then call train_nep(..., finetune_from="pretrained/nep.txt")
         """
-        with open(path) as f:
-            lines = [ln.strip() for ln in f if ln.strip()]
+        from .nep_format import parse_nep_txt
 
-        # Count header lines (non-numeric lines at the top)
-        header_lines = 0
-        for ln in lines:
-            try:
-                float(ln)
-                break
-            except ValueError:
-                header_lines += 1
-
-        # Use float64 as the numpy transport dtype so we preserve every digit
-        # written to nep.txt; the target .copy_() downcasts to the parameter's
-        # actual dtype (float32 or float64) without going through float32 first.
-        vals = np.asarray([float(ln) for ln in lines[header_lines:]],
-                          dtype=np.float64)
+        parsed = parse_nep_txt(path)
+        if parsed.model_name != "nep":
+            raise ValueError(
+                f"{path}: NEPModel only loads model 'nep', got {parsed.model_name!r}"
+            )
+        vals = parsed.parameters
         idx = 0
         dim = self.dim
         neurons = self.num_neurons
@@ -569,11 +591,16 @@ class NEPModel(nn.Module):
             self.fitting_nets[t].w1.data.copy_(torch.from_numpy(w1.copy()))
             idx += neurons
 
-        # Shared output bias
+        # Shared output bias and per-type energy reference
         self.b1.data.fill_(float(vals[idx]))
         idx += 1
+        self.energy_reference.copy_(
+            torch.from_numpy(parsed.energy_reference.copy()).to(
+                device=self.energy_reference.device, dtype=self.energy_reference.dtype
+            )
+        )
 
-        # c_param_2: saved as (n_rad+1, bs_rad+1, nt, nt), model: (nt, nt, n+1, b+1)
+        # c_param_2: parsed.parameters is normalized to (n_rad+1, bs_rad+1, nt, nt)
         nt = self.num_types
         n_c2 = (self.n_max_radial + 1) * (self.basis_size_radial + 1) * nt * nt
         c2 = vals[idx:idx + n_c2].reshape(
@@ -591,21 +618,17 @@ class NEPModel(nn.Module):
             idx += n_c3
 
         # q_scaler (buffer — kept; the weights were trained against it)
-        q_scaler = vals[idx:idx + dim]
-        self.q_scaler.copy_(torch.from_numpy(q_scaler.copy()))
-        idx += dim
+        self.q_scaler.copy_(torch.from_numpy(parsed.q_scaler.copy()))
 
         # flexible ZBL table at the end of a "zbl 0 0" file: adopt it (a
         # fine-tune from a flexible model keeps its ZBL unless nep.in gives
         # its own zbl.in, which was applied at construction)
         n_pairs = nt * (nt + 1) // 2
-        file_flexible = any(ln.split()[:3] == ["zbl", "0", "0"]
-                            for ln in lines[:header_lines])
-        if file_flexible and self.zbl is not None and self.zbl_flexible is None:
-            if len(vals) < idx + 10 * n_pairs:
+        if parsed.zbl_flexible and self.zbl is not None and self.zbl_flexible is None:
+            if parsed.zbl_parameters is None or len(parsed.zbl_parameters) < 10 * n_pairs:
                 raise ValueError(f"{path}: 'zbl 0 0' header but the flexible "
                                  f"ZBL table ({10 * n_pairs} numbers) is missing")
-            self.set_flexible_zbl(vals[idx:idx + 10 * n_pairs].reshape(n_pairs, 10))
+            self.set_flexible_zbl(parsed.zbl_parameters[:10 * n_pairs].reshape(n_pairs, 10))
             self.zbl_typewise_factor = None
 
     # ---- flexible ZBL (GPUMD zbl.in) --------------------------------------
@@ -653,8 +676,12 @@ class NEPModel(nn.Module):
                     phi_pair=self.zbl_phi_pair)
 
     def save_nep_txt(self, path: str, max_NN_radial: int,
-                     max_NN_angular: int):
-        """Save model to GPUMD nep4 nep.txt format.
+                     max_NN_angular: int, *, format_version: int = 0):
+        """Save model to GPUMD nep.txt format.
+
+        ``format_version=0`` (default) writes legacy ``nep4`` / ``nep4_zbl``.
+        ``format_version=1`` writes upstream GPUMD ``format_version 1`` with
+        channel-major ``c_ij``, ``energy_reference``, and ``@`` data blocks.
 
         ``max_NN_radial`` / ``max_NN_angular`` are mandatory: GPUMD's nep.txt
         parser requires the cutoff line to always carry 4 numbers
@@ -662,6 +689,8 @@ class NEPModel(nn.Module):
         Compute them from the training set via
         :func:`torchnep.train.compute_max_neighbors`.
         """
+        if format_version not in (0, 1):
+            raise ValueError(f"format_version must be 0 or 1, got {format_version!r}")
         if max_NN_radial <= 0 or max_NN_angular <= 0:
             raise ValueError(
                 "save_nep_txt requires max_NN_radial > 0 and "
@@ -671,26 +700,19 @@ class NEPModel(nn.Module):
                 f"max_NN_angular={max_NN_angular}. "
                 "Use torchnep.train.compute_max_neighbors(structures) to "
                 "obtain them.")
-        lines = []
-        zbl_suffix = "_zbl" if self.zbl is not None else ""
-        lines.append(f"nep4{zbl_suffix} {self.num_types} "
-                     + " ".join(self.type_names))
-
+        eref = self.energy_reference.detach().cpu().numpy().astype(np.float64)
+        zbl_line = None
         if self.zbl is not None:
             tw = self.zbl_typewise_factor
             rc_inner_out = self.zbl / 2.0
             rc_outer_out = self.zbl
             if self.zbl_flexible is not None:
-                lines.append("zbl 0 0")     # GPUMD: flexible ZBL, table at the end
+                zbl_line = "zbl 0 0"
             elif tw is not None:
-                lines.append(f"zbl {rc_inner_out} {rc_outer_out} {tw}")
+                zbl_line = f"zbl {rc_inner_out} {rc_outer_out} {tw}"
             else:
-                lines.append(f"zbl {rc_inner_out} {rc_outer_out}")
+                zbl_line = f"zbl {rc_inner_out} {rc_outer_out}"
 
-        # Format cutoff: integer if whole number (matches GPUMD style).
-        # GPUMD's nep.txt parser requires max_NN_radial and max_NN_angular
-        # at the end of the cutoff line; per-species cutoffs are written as
-        # "cutoff rR1 rA1 ... rRn rAn MN_R MN_A" (2 * num_types + 3 tokens).
         def _fmt(v):
             return str(int(v)) if v == int(v) else str(v)
         if self.rc_radial_per_type is None:
@@ -698,21 +720,7 @@ class NEPModel(nn.Module):
         else:
             cut = [v for pair in zip(self.rc_radial_per_type,
                                      self.rc_angular_per_type) for v in pair]
-        lines.append("cutoff " + " ".join(_fmt(v) for v in cut)
-                     + f" {max_NN_radial} {max_NN_angular}")
-        lines.append(f"n_max {self.n_max_radial} {self.n_max_angular}")
-        lines.append(f"basis_size {self.basis_size_radial} "
-                     f"{self.basis_size_angular}")
-        # l_max line: L_max + GPUMD-core flags + q_123 / q_233 / q_134.
-        #
-        # Field 2 (has_q_222) is written with the legacy encoding "2 if on
-        # else 0" — this matches GPUMD's fitness.cu (``has_q_222 ? 2 : 0``)
-        # so that older GPUMD builds (which read this field as ``L_max_4body``
-        # and treated >=2 as "enable q_222") still load the model correctly.
-        #
-        # Trailing zero flags are trimmed to >=3 fields so a baseline model
-        # with no extras prints exactly the classic ``l_max L_3b 2 0``
-        # three-token line that older GPUMD builds produced and parsed.
+        cutoff_tokens = [*(_fmt(v) for v in cut), str(max_NN_radial), str(max_NN_angular)]
         lmax_flags = [self.l_max_3b,
                       2 if self.has_q_222 else 0,
                       self.has_q_1111,
@@ -720,7 +728,74 @@ class NEPModel(nn.Module):
                       self.has_q_123, self.has_q_233, self.has_q_134]
         while len(lmax_flags) > 3 and lmax_flags[-1] == 0:
             lmax_flags.pop()
-        lines.append("l_max " + " ".join(str(x) for x in lmax_flags))
+        lmax_tokens = [str(x) for x in lmax_flags]
+
+        if format_version == 1:
+            from .nep_format import format_v1_header_and_blocks
+
+            param_lines = []
+            for t in range(self.num_types):
+                net = self.fitting_nets[t]
+                w0 = net.w0.detach().cpu().numpy().T  # (neurons, dim)
+                param_lines.extend(f"{v:.10e}" for v in w0.flat)
+                param_lines.extend(f"{v:.10e}" for v in net.b0.detach().cpu().numpy())
+                param_lines.extend(f"{v:.10e}" for v in net.w1.detach().cpu().numpy())
+            param_lines.append(f"{self.b1.item():.10e}")
+            # format_version 1 uses channel-major (nt, nt, n+1, b+1) == c_param layout!
+            c2 = self.c_param_2.detach().cpu().numpy()
+            param_lines.extend(f"{v:.10e}" for v in c2.flat)
+            if self.c_param_3 is not None:
+                c3 = self.c_param_3.detach().cpu().numpy()
+                param_lines.extend(f"{v:.10e}" for v in c3.flat)
+            q_lines = [f"{v:.10e}" for v in self.q_scaler.detach().cpu().numpy()]
+            zbl_lines = (
+                [f"{v:.10e}" for v in self.zbl_flexible.detach().cpu().numpy().reshape(-1)]
+                if self.zbl_flexible is not None
+                else None
+            )
+            text = format_v1_header_and_blocks(
+                model_name="nep",
+                type_names=self.type_names,
+                cutoff_tokens=cutoff_tokens,
+                n_max_radial=self.n_max_radial,
+                n_max_angular=self.n_max_angular,
+                basis_size_radial=self.basis_size_radial,
+                basis_size_angular=self.basis_size_angular,
+                l_max_tokens=lmax_tokens,
+                num_neurons=self.num_neurons,
+                energy_reference=eref.tolist(),
+                zbl_line=zbl_line,
+                parameters_channel_major=param_lines,
+                q_scaler=q_lines,
+                zbl_parameters=zbl_lines,
+            )
+            with open(path, "w") as f:
+                f.write(text)
+            return
+
+        # Legacy format_version=0: fold uniform energy_reference into b1 if set;
+        # distinct per-type energy_reference requires format_version=1.
+        b1_out = self.b1.item()
+        if np.any(eref != 0.0):
+            if np.allclose(eref, eref[0], atol=0.0, rtol=0.0):
+                b1_out = b1_out - float(eref[0])
+            else:
+                raise ValueError(
+                    "legacy nep4 format cannot encode distinct per-type energy_reference; "
+                    "pass format_version=1 to save_nep_txt."
+                )
+
+        lines = []
+        zbl_suffix = "_zbl" if self.zbl is not None else ""
+        lines.append(f"nep4{zbl_suffix} {self.num_types} "
+                     + " ".join(self.type_names))
+        if zbl_line is not None:
+            lines.append(zbl_line)
+        lines.append("cutoff " + " ".join(cutoff_tokens))
+        lines.append(f"n_max {self.n_max_radial} {self.n_max_angular}")
+        lines.append(f"basis_size {self.basis_size_radial} "
+                     f"{self.basis_size_angular}")
+        lines.append("l_max " + " ".join(lmax_tokens))
         lines.append(f"ANN {self.num_neurons} 0")
 
         # Per-type NN weights
@@ -735,7 +810,7 @@ class NEPModel(nn.Module):
                 lines.append(f"  {v:.10e}")
 
         # Common output bias (shared across all types — GPUMD convention)
-        lines.append(f"  {self.b1.item():.10e}")
+        lines.append(f"  {b1_out:.10e}")
 
         # c2: stored as (n_max+1, basis+1, nt, nt)
         c2 = self.c_param_2.detach().cpu().numpy().transpose(2, 3, 0, 1)
@@ -777,6 +852,28 @@ def gpumd_init_parameters(model: NEPModel) -> None:
         torch.nn.init.uniform_(net.w0, -1.0, 1.0)
         torch.nn.init.uniform_(net.b0, -1.0, 1.0)
         torch.nn.init.uniform_(net.w1, -1.0, 1.0)
+
+
+def slim_config(config: dict, keep_type_names: List[str]) -> dict:
+    """A ``parse_nep_in`` config restricted to ``keep_type_names`` (in that
+    order): the type list and everything indexed by type follows — the
+    per-species cutoffs and the rows of a flexible ZBL (zbl.in) pair table.
+    The architecture of the model :func:`slim_model` returns."""
+    unknown = [t for t in keep_type_names if t not in config["type_names"]]
+    if unknown:
+        raise ValueError(f"Types not in source config: {unknown}")
+    keep_idx = [config["type_names"].index(t) for t in keep_type_names]
+    out = dict(config)
+    out["type_names"] = list(keep_type_names)
+    out["num_types"] = len(keep_idx)
+    for key in ("cutoff_radial_per_type", "cutoff_angular_per_type"):
+        if config.get(key) is not None:
+            out[key] = [config[key][i] for i in keep_idx]
+    if config.get("zbl_flexible") is not None:
+        rows, T = config["zbl_flexible"], config["num_types"]
+        out["zbl_flexible"] = [list(rows[zbl_pair_index(keep_idx[a], keep_idx[b], T)])
+                               for a in range(len(keep_idx)) for b in range(a, len(keep_idx))]
+    return out
 
 
 def slim_model(model: NEPModel, keep_type_names: List[str]) -> NEPModel:
@@ -852,13 +949,14 @@ def slim_model(model: NEPModel, keep_type_names: List[str]) -> NEPModel:
         dst.b0.data.copy_(src.b0.data)
         dst.w1.data.copy_(src.w1.data)
 
-    # Shared bias and q_scaler (independent of num_types)
+    # Shared bias, energy_reference, and q_scaler
     new_model.b1.data.copy_(model.b1.data)
     new_model.q_scaler.copy_(model.q_scaler)
 
     # c_param: slice rows and columns for kept types
     with torch.no_grad():
         ix = torch.tensor(keep_idx, device=dev)
+        new_model.energy_reference.copy_(model.energy_reference[ix])
         new_model.c_param_2.data.copy_(model.c_param_2.data[ix][:, ix])
         if new_model.c_param_3 is not None:
             new_model.c_param_3.data.copy_(model.c_param_3.data[ix][:, ix])

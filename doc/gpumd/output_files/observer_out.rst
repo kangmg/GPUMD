@@ -5,11 +5,9 @@
 ``observer.out``
 ================
 
-This file contains the global thermodynamic quantities sampled at a given frequency, for each of the specified potentials.
-This file is generated when the :ref:`dump_observer keyword <kw_dump_observer>` is invoked, which also controls the frequency of the output.
+The :ref:`dump_observer <kw_dump_observer>` command appends the thermodynamic quantities of each NEP model at the specified interval.
+With only the main model, the file is named ``observer.out``.
+With auxiliary models, ``observer0.out`` holds the results of the main model and ``observer1.out``, ``observer2.out``, ... hold those of the auxiliary models in the order listed on the ``dump_observer`` line.
 
-* If `mode` in `dump_observer` is set to `observe`, then one file will be written for each of the `N` specified potentials, with the name `observer*.out`.
-* If `mode` in `dump_observer` is set to `average`, then only a single file will be written, correspond to the thermodynamic quantities computed with the average potential.
-
-Refer to :ref:`thermo.out <thermo_out>` for the format of this file.
-
+See :ref:`thermo.out <thermo_out>` for the file format.
+Under PIMD, each row holds the temperature and kinetic energy of the centroid velocities, and the potential energy and pressure evaluated at the centroid.

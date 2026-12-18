@@ -5,11 +5,9 @@
 ``observer.xyz``
 ================
 
-File containing atomistic positions, velocities and forces.
-It is generated when invoking the :ref:`dump_observer keyword <kw_dump_observer>`.
-
-* In the case of `dump_observer` being in `observe` mode, an XYZ-file for each potential will be written with the potential index in the `run.in`-file appended to the filename. For example, `observer0.xyz` corresponding to the first NEP potential specified in `run.in`, `observer1.xyz` to the second, and so forth.
-* In the case of `mode` being `average`, only a single file will be written, corresponding to the average of the supplied NEP potentials. 
+The :ref:`dump_observer <kw_dump_observer>` command writes positions and, optionally, velocities and forces for each NEP model.
+With only the main model, the file is named ``observer.xyz``.
+With auxiliary models, ``observer0.xyz`` holds the results of the main model and ``observer1.xyz``, ``observer2.xyz``, ... hold those of the auxiliary models in the order listed on the ``dump_observer`` line.
 
 File format
 -----------

@@ -4,47 +4,54 @@ from pathlib import Path
 
 import torch
 
+from ..nep_format import parse_nep_txt
 from .errors import QNEPError
 from .model import QNEPConfig, QNEPModel
 
 
 def load_gpumd_reference(path: str | Path) -> QNEPModel:
-    """Import uniform-cutoff, non-ZBL nep4_charge2 weights for E/F parity checks."""
-    lines = Path(path).read_text().splitlines()
-    header = lines[0].split()
-    if header[0] != "nep4_charge2" or len(header) != 2 + int(header[1]):
-        raise QNEPError("reference import requires a non-ZBL nep4_charge2 model")
-    expected = ("cutoff", "n_max", "basis_size", "l_max", "ANN")
-    fields = [line.split() for line in lines[1:6]]
-    if tuple(row[0] for row in fields) != expected:
-        raise QNEPError("unsupported qNEP header layout")
-    if tuple(len(row) for row in fields) != (5, 3, 3, 4, 3):
+    """Import uniform-cutoff, non-ZBL qNEP2 (legacy nep4_charge2 or format_version 1)."""
+    try:
+        parsed = parse_nep_txt(path)
+    except ValueError as error:
+        raise QNEPError(str(error)) from error
+    if parsed.model_name != "qnep2" or parsed.has_zbl:
+        raise QNEPError("reference import requires a non-ZBL nep4_charge2 / qnep2 model")
+    if parsed.rc_radial_per_type is not None:
         raise QNEPError(
             "reference import supports uniform cutoffs and three l_max entries"
         )
+    if parsed.has_q_112 or parsed.has_q_123 or parsed.has_q_233 or parsed.has_q_134:
+        raise QNEPError(
+            "reference import supports uniform cutoffs and three l_max entries"
+        )
+    l_max = (parsed.l_max_3b, 2 if parsed.has_q_222 else 0, parsed.has_q_1111)
     config = QNEPConfig(
-        type_names=tuple(header[2:]),
-        cutoff_radial=float(fields[0][1]),
-        cutoff_angular=float(fields[0][2]),
-        n_max_radial=int(fields[1][1]),
-        n_max_angular=int(fields[1][2]),
-        basis_size_radial=int(fields[2][1]),
-        basis_size_angular=int(fields[2][2]),
-        l_max=tuple(int(value) for value in fields[3][1:]),
-        neuron=int(fields[4][1]),
+        type_names=parsed.type_names,
+        cutoff_radial=parsed.rc_radial,
+        cutoff_angular=parsed.rc_angular,
+        n_max_radial=parsed.n_max_radial,
+        n_max_angular=parsed.n_max_angular,
+        basis_size_radial=parsed.basis_size_radial,
+        basis_size_angular=parsed.basis_size_angular,
+        l_max=l_max,
+        neuron=parsed.num_neurons,
     )
     model = QNEPModel(config).double()
-    values = torch.tensor(
-        [float(token) for line in lines[6:] for token in line.split()],
-        dtype=torch.float64,
-    )
+    values = torch.tensor(parsed.parameters, dtype=torch.float64)
+    q_scaler = torch.tensor(parsed.q_scaler, dtype=torch.float64)
     types, neurons, dim = len(config.type_names), config.neuron, model.nep.dim
     radial_count = types**2 * (config.n_max_radial + 1) * (config.basis_size_radial + 1)
     angular_count = (
         types**2 * (config.n_max_angular + 1) * (config.basis_size_angular + 1)
     )
-    count = types * (dim + 3) * neurons + 2 + radial_count + angular_count + dim
-    if len(values) != count or not torch.isfinite(values).all():
+    expected_params = types * (dim + 3) * neurons + 2 + radial_count + angular_count
+    if (
+        len(values) != expected_params
+        or len(q_scaler) != dim
+        or not torch.isfinite(values).all()
+        or not torch.isfinite(q_scaler).all()
+    ):
         raise QNEPError("qNEP parameter count or numeric values are invalid")
     offset = 0
     with torch.no_grad():
@@ -63,6 +70,9 @@ def load_gpumd_reference(path: str | Path) -> QNEPModel:
         offset += 1
         model.nep.b1.copy_(values[offset])
         offset += 1
+        model.nep.energy_reference.copy_(
+            torch.tensor(parsed.energy_reference, dtype=torch.float64)
+        )
         radial = values[offset : offset + radial_count].reshape(
             config.n_max_radial + 1, config.basis_size_radial + 1, types, types
         )
@@ -74,5 +84,5 @@ def load_gpumd_reference(path: str | Path) -> QNEPModel:
             )
             model.nep.c_param_3.copy_(angular.permute(2, 3, 0, 1))
         offset += angular_count
-        model.nep.q_scaler.copy_(values[offset : offset + dim])
+        model.nep.q_scaler.copy_(q_scaler)
     return model

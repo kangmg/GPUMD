@@ -34,6 +34,18 @@ from .nep import NEPCalculator
 from . import ops
 
 
+def _dist_timeout():
+    """Collective timeout shared by every sharded path (training, prediction,
+    extrapolation). It has to cover the longest legitimate wait — rank 0 alone
+    writing the end-of-training prediction files, or the MaxVol merges of the
+    active-set owners — while the other ranks already sit in the next
+    collective. It also decides how long a hung collective burns the whole
+    allocation before the watchdog aborts, so the default is 30 minutes rather
+    than hours. Override with TORCHNEP_DIST_TIMEOUT_MIN."""
+    from datetime import timedelta
+    return timedelta(minutes=float(os.environ.get("TORCHNEP_DIST_TIMEOUT_MIN", 30)))
+
+
 # GPUMD writes this sentinel into the reference column of virial_train.out /
 # stress_train.out for structures that carry no reference virial (see GPUMD
 # src/main_nep/structure.cu: ``structure.virial[m] = -1e6``). For stress it
@@ -90,14 +102,15 @@ class _Progress:
     """Frames-done progress line for predict_dataset: tqdm when installed,
     otherwise a dependency-free single-line bar. Silent when verbose=False."""
 
-    def __init__(self, total, enabled):
+    def __init__(self, total, enabled, desc="predict"):
         self.total, self.enabled, self.n, self.t0 = total, enabled, 0, time.time()
+        self.desc = desc
         self.bar = None
         if enabled:
             try:
                 from tqdm import tqdm
                 self.bar = tqdm(total=total, unit="frame", unit_scale=True,
-                                desc="  predict", dynamic_ncols=True, leave=True)
+                                desc=f"  {desc}", dynamic_ncols=True, leave=True)
             except Exception:
                 self.bar = None
                 self._draw()
@@ -115,7 +128,7 @@ class _Progress:
         frac = self.n / max(1, self.total); el = time.time() - self.t0
         eta = el / frac - el if frac > 0 else 0.0
         width = 30; done = int(width * frac)
-        print(f"\r  predict [{'#' * done}{'-' * (width - done)}] {self.n}/{self.total} frames "
+        print(f"\r  {self.desc} [{'#' * done}{'-' * (width - done)}] {self.n}/{self.total} frames "
               f"{100 * frac:5.1f}%  {el:6.1f}s  ETA {eta:6.1f}s", end="", flush=True)
 
     def close(self):
@@ -370,10 +383,7 @@ def _predict_frames(calc, xyz_file, offsets, natoms, output_dir, dt, np_dtype,
     acc = {"e": [0.0, 0.0, 0], "f": [0.0, 0.0, 0], "v": [0.0, 0.0, 0]}
 
     def _accum(key, d):
-        d = d[np.isfinite(d)]
-        if d.size:
-            acc[key][0] += float(np.sum(d * d)); acc[key][1] += float(np.sum(np.abs(d)))
-            acc[key][2] += int(d.size)
+        _accum_into(acc, key, d)
 
     tm = {"read": 0.0, "neighbors": 0.0, "compute": 0.0, "write": 0.0}
     # one neighbor-list worker pool for all chunks (fork; workers never touch CUDA)
@@ -428,7 +438,27 @@ def _predict_frames(calc, xyz_file, offsets, natoms, output_dir, dt, np_dtype,
     return acc, tm, batch_size
 
 
-def _metrics_table(acc, log):
+def _accum_into(acc, key, d):
+    """Add the finite entries of the error array ``d`` to acc[key] = [sum sq, sum abs, count]."""
+    d = np.asarray(d, dtype=np.float64).ravel()
+    d = d[np.isfinite(d)]
+    if d.size:
+        acc[key][0] += float(np.sum(d * d)); acc[key][1] += float(np.sum(np.abs(d)))
+        acc[key][2] += int(d.size)
+
+
+def _metrics_from_arrays(e_pred, e_ref, f_pred, f_ref, v_pred, v_ref):
+    """E/F/V error sums of full prediction arrays (per-atom energies and virials, forces per atom);
+    frames without a virial label (-1e6 sentinel) are left out of V, NaN references everywhere."""
+    acc = {"e": [0.0, 0.0, 0], "f": [0.0, 0.0, 0], "v": [0.0, 0.0, 0]}
+    _accum_into(acc, "e", np.asarray(e_pred) - np.asarray(e_ref))
+    _accum_into(acc, "f", np.asarray(f_pred) - np.asarray(f_ref))
+    v_ref = np.asarray(v_ref); vmask = v_ref[:, 0] > _MISSING_VIRIAL / 2
+    _accum_into(acc, "v", np.asarray(v_pred)[vmask] - v_ref[vmask])
+    return acc
+
+
+def _metrics_table(acc, log, title=None):
     rows = []
     for key, label, per in (("e", "Energy (eV/atom)", "frames"),
                             ("f", "Force  (eV/A)", "atoms"),
@@ -438,6 +468,8 @@ def _metrics_table(acc, log):
             cov = n // 3 if key == "f" else (n // 6 if key == "v" else n)
             rows.append((label, np.sqrt(sq / n), ab / n, f"{cov} {per}"))
     if rows:
+        if title:
+            log(f"  {title}")
         log("  " + "-" * 58)
         log(f"  {'':18s} {'RMSE':>12s} {'MAE':>12s}")
         for label, rmse, mae, cov in rows:
@@ -494,7 +526,8 @@ def predict_dataset(
 
     The format mirrors GPUMD's *_train.out files, so the two can be diffed
     column by column. When reference labels are present, a summary of the
-    energy/force/virial RMSE and MAE is printed at the end.
+    energy/force/virial RMSE and MAE is printed at the end. The contraction
+    backend is chosen automatically (see ``torchnep.ops.resolve_backend``).
 
     Parameters
     ----------
@@ -511,9 +544,6 @@ def predict_dataset(
         0 — disabled (default).
         1 — write per-frame averaged ``q * q_scaler`` to descriptor.out.
         2 — write per-atom ``q * q_scaler`` to descriptor.out.
-
-    The contraction backend is chosen automatically (see
-    ``torchnep.ops.resolve_backend``).
     """
     from .train import _default_alloc_conf
     from .data import index_xyz
@@ -605,7 +635,7 @@ def predict_dataset_sharded(
         local_world_env = int(os.environ.get("LOCAL_WORLD_SIZE",
                               os.environ.get("SLURM_NTASKS_PER_NODE", world_size)))
         pg_backend = "nccl" if cuda_available and local_world_env <= n_gpus else "gloo"
-        dist.init_process_group(backend=pg_backend,
+        dist.init_process_group(backend=pg_backend, timeout=_dist_timeout(),
                                 device_id=torch.device(device) if cuda_available else None)
         _register_pg_atexit()
     rank, world_size = dist.get_rank(), dist.get_world_size()
@@ -705,8 +735,9 @@ def predict_dataset_sharded(
 
 def predict_from_store(model, data_store, output_dir: str,
                        batch_size: int = 1000,
-                                          verbose: bool = True,
-                       suffix: str = "train"):
+                       verbose: bool = True,
+                       suffix: str = "train",
+                       metrics_log=None, metrics_title=None):
     """Run prediction using an already-loaded NEPModel + StreamDataStore.
 
     Designed for the end of training: reuses the preprocessed data_store so
@@ -721,6 +752,8 @@ def predict_from_store(model, data_store, output_dir: str,
 
     ``suffix`` picks the file-name tail: "train" (default) for the training
     set, "test" for the validation set (GPUMD's *_test.out naming).
+    ``metrics_log``: a print-like function; when given, the E/F/V RMSE / MAE
+    table of ``predict_dataset`` is written through it (``metrics_title`` on top).
     """
     def _log(msg):
         if verbose:
@@ -820,6 +853,9 @@ def predict_from_store(model, data_store, output_dir: str,
 
     _log(f"  write:    {time.time() - t_write:5.1f}s   "
          f"-> {output_dir}/(energy|force|virial|stress)_{suffix}.out")
+    if metrics_log is not None:
+        _metrics_table(_metrics_from_arrays(e_pred, e_ref_pa, f_pred, forces_ref, v_pred, virial_ref),
+                       metrics_log, metrics_title)
 
 
 # ---------------------------------------------------------------------------
@@ -939,8 +975,9 @@ def _write_predictions(output_dir: str, n_total_frames: int,
 def predict_from_store_sharded(model, data_store, local_global_idx,
                                 n_total_frames: int, output_dir: str,
                                 batch_size: int = 1000,
-                                                            verbose: bool = True,
-                                suffix: str = "train"):
+                                verbose: bool = True,
+                                suffix: str = "train",
+                                metrics_log=None, metrics_title=None):
     """DDP equivalent of ``predict_from_store``: each rank predicts its local
     data-store shard, arrays are gathered to rank 0, rank 0 writes the four
     ``*_{suffix}.out`` files in input-xyz order ("train" or "test").
@@ -955,6 +992,7 @@ def predict_from_store_sharded(model, data_store, local_global_idx,
         frame (length == ``data_store.n``). Supplied by the random shard
         assignment in ``train_nep_sharded``.
     n_total_frames : int  total frames across all ranks (pre-drop).
+    metrics_log, metrics_title : as in ``predict_from_store`` (used on rank 0).
     """
     import torch.distributed as dist
     rank = dist.get_rank() if dist.is_initialized() else 0
@@ -1062,3 +1100,6 @@ def predict_from_store_sharded(model, data_store, local_global_idx,
                        v_pred_g, v_ref_g, suffix=suffix)
     _log(f"  write:    {time.time() - t_write:5.1f}s   "
          f"-> {output_dir}/(energy|force|virial|stress)_{suffix}.out")
+    if metrics_log is not None:
+        _metrics_table(_metrics_from_arrays(e_pred_g, e_ref_g, f_pred_g, f_ref_g, v_pred_g, v_ref_g),
+                       metrics_log, metrics_title)

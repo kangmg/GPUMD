@@ -1,4 +1,4 @@
-nep4_zbl 3 Cr Co Ni
+nep4_zbl 3 Cr Co Ni 
 zbl 1.25 2.5
 cutoff 6 4 134 42
 n_max 8 8

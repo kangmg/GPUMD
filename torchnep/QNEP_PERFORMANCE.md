@@ -242,7 +242,7 @@ all geometries, or exact resume after integrating a new backend.
 
 Run from the **repository root**, using Python 3.12+ with compatible PyTorch,
 NumPy, and ASE already installed. The benchmark is checkout-only and reads
-`tests_pytest/fixtures/structures/water-nat63-from-md.xyz`; it is not part of
+`tests/pytest/fixtures/structures/water-nat63-from-md.xyz`; it is not part of
 TorchNEP's wheel. These reproduction commands currently require a working
 CUDA runtime and `nvidia-smi`, including the CPU sweep's environment metadata.
 Select the interpreter instead of changing an existing CUDA environment:

@@ -2,12 +2,10 @@
 .. index::
    single: Angular Dependent Potential
 
-Angular Dependent Potential (ADP)
+Angular-dependent potential (ADP)
 ==================================
 
-:program:`GPUMD` supports the Angular Dependent Potential (ADP), which is an extension of the embedded atom method (:term:`EAM`) that includes angular forces through dipole and quadrupole distortions of the local atomic environment.
-
-The ADP was developed to provide a more accurate description of directional bonding and angular forces in metallic systems, particularly for materials where traditional EAM potentials fail to capture the full complexity of atomic interactions. The ADP formalism is especially useful for modeling complex crystal structures, defects, and phase transformations in metals and alloys.
+:program:`GPUMD` supports the Angular-dependent potential (ADP), which is an extension of the embedded atom method (:term:`EAM`) that includes angular forces through dipole and quadrupole distortions of the local atomic environment.
 
 Potential form
 --------------
@@ -15,10 +13,11 @@ Potential form
 General form
 ^^^^^^^^^^^^
 
-The ADP is described in detail by Mishin et al. [Mishin2005]_ and has been successfully applied to various metallic systems including the Cu-Ta system [Pun2015]_, U-Mo alloys [Starikov2018]_, etc. The total energy of atom :math:`i` is given by:
+The ADP formalism is described in [Mishin2005]_, with applications to Cu-Ta [Pun2015]_ and U-Mo [Starikov2018]_.
+The site energy of atom :math:`i` is
 
 .. math::
-   
+
    E_i = F_\alpha\left(\sum_{j\neq i} \rho_\beta(r_{ij})\right) + \frac{1}{2} \sum_{j\neq i} \phi_{\alpha\beta}(r_{ij}) + \frac{1}{2} \sum_s (\mu_{is})^2 + \frac{1}{2} \sum_{s,t} (\lambda_{ist})^2 - \frac{1}{6} \nu_i^2
 
 where:
@@ -38,7 +37,7 @@ Angular terms
 The dipole distortion tensor represents the first moment of the local environment:
 
 .. math::
-   
+
    \mu_{is} = \sum_{j\neq i} u_{\alpha\beta}(r_{ij}) r_{ij}^s
 
 where :math:`u_{\alpha\beta}(r)` is a tabulated function and :math:`r_{ij}^s` is the :math:`s`-component of the vector from atom :math:`i` to atom :math:`j`.
@@ -46,13 +45,13 @@ where :math:`u_{\alpha\beta}(r)` is a tabulated function and :math:`r_{ij}^s` is
 The quadrupole distortion tensor represents the second moment of the local environment:
 
 .. math::
-   
+
    \lambda_{ist} = \sum_{j\neq i} w_{\alpha\beta}(r_{ij}) r_{ij}^s r_{ij}^t
 
 where :math:`w_{\alpha\beta}(r)` is another tabulated function. The trace of the quadrupole tensor is:
 
 .. math::
-   
+
    \nu_i = \lambda_{ixx} + \lambda_{iyy} + \lambda_{izz}
 
 The angular terms :math:`\mu` and :math:`\lambda` introduce directional dependence into the potential energy, allowing the ADP to capture angular forces that are absent in the traditional EAM formalism. These terms are essential for accurately modeling materials with complex bonding environments.
@@ -69,45 +68,45 @@ The ADP potential file follows the extended DYNAMO setfl format, which is compat
 **Header section** (lines 1-5):
 
 - Lines 1-3: Comment lines (can contain any text, typically author and date information)
-- Line 4: :attr:`Nelements` :attr:`Element1` :attr:`Element2` ... :attr:`ElementN`
+- Line 4: ``Nelements`` ``Element1`` ``Element2`` ... ``ElementN``
 
-  * :attr:`Nelements`: Number of elements in the potential
-  * :attr:`Element1`, :attr:`Element2`, etc.: Element symbols (e.g., Cu, Ta, Mo)
+  * ``Nelements``: Number of elements in the potential
+  * ``Element1``, ``Element2``, etc.: Element symbols (e.g., Cu, Ta, Mo)
 
-- Line 5: :attr:`Nrho` :attr:`drho` :attr:`Nr` :attr:`dr` :attr:`cutoff`
+- Line 5: ``Nrho`` ``drho`` ``Nr`` ``dr`` ``cutoff``
 
-  * :attr:`Nrho`: Number of points in the embedding function :math:`F(\rho)` tabulation
-  * :attr:`drho`: Spacing between tabulated :math:`\rho` values
-  * :attr:`Nr`: Number of points in the pair potential and density function tabulations
-  * :attr:`dr`: Spacing between tabulated :math:`r` values
-  * :attr:`cutoff`: Cutoff distance for all functions (in Angstroms)
+  * ``Nrho``: Number of points in the embedding function :math:`F(\rho)` tabulation
+  * ``drho``: Spacing between tabulated :math:`\rho` values
+  * ``Nr``: Number of points in the pair potential and density function tabulations
+  * ``dr``: Spacing between tabulated :math:`r` values
+  * ``cutoff``: Cutoff distance for all functions (in Angstroms)
 
-**Per-element sections** (repeated :attr:`Nelements` times):
+**Per-element sections** (repeated ``Nelements`` times):
 
 Each element section contains:
 
-- Line 1: :attr:`atomic_number` :attr:`mass` :attr:`lattice_constant` :attr:`lattice_type`
+- Line 1: ``atomic_number`` ``mass`` ``lattice_constant`` ``lattice_type``
 
-  * :attr:`atomic_number`: Atomic number of the element
-  * :attr:`mass`: Atomic mass (in amu)
-  * :attr:`lattice_constant`: Equilibrium lattice constant (in Angstroms)
-  * :attr:`lattice_type`: Crystal structure (e.g., fcc, bcc, hcp)
+  * ``atomic_number``: Atomic number of the element
+  * ``mass``: Atomic mass (in amu)
+  * ``lattice_constant``: Equilibrium lattice constant (in Angstroms)
+  * ``lattice_type``: Crystal structure (e.g., fcc, bcc, hcp)
 
-- Next :attr:`Nrho` values: Embedding function :math:`F(\rho)` 
+- Next ``Nrho`` values: Embedding function :math:`F(\rho)`
 
   * Tabulated values of :math:`F` at :math:`\rho = 0, \Delta\rho, 2\Delta\rho, ..., (N_\rho-1)\Delta\rho`
   * Units: eV
 
-- Next :attr:`Nr` values: Electron density function :math:`\rho(r)`
+- Next ``Nr`` values: Electron density function :math:`\rho(r)`
 
   * Tabulated values at :math:`r = 0, \Delta r, 2\Delta r, ..., (N_r-1)\Delta r`
   * Units: electron density
 
 **Pair potential section**:
 
-For all element pairs :math:`(i, j)` with :math:`i \geq j` (upper triangular, since :math:`\phi_{ij} = \phi_{ji}`):
+For all element pairs :math:`(i, j)` with :math:`i \geq j` (lower triangular, since :math:`\phi_{ij} = \phi_{ji}`):
 
-- :attr:`Nr` values: Pair potential :math:`\phi_{ij}(r)`
+- ``Nr`` values: Pair potential :math:`\phi_{ij}(r)`
 
   * Tabulated as :math:`r \times \phi(r)` (scaled by distance)
   * Units: eV·Angstrom
@@ -117,22 +116,23 @@ For all element pairs :math:`(i, j)` with :math:`i \geq j` (upper triangular, si
 
 For all element pairs :math:`(i, j)` with :math:`i \geq j`:
 
-- :attr:`Nr` values: Dipole function :math:`u_{ij}(r)`
+- ``Nr`` values: Dipole function :math:`u_{ij}(r)`
 
   * Tabulated as :math:`u(r)` (NOT scaled by distance)
-  * Units: electron density·Angstrom
+  * Units: eV\ :math:`^{1/2}`/Å
   * Same ordering as pair potentials
 
 **Quadrupole function section**:
 
 For all element pairs :math:`(i, j)` with :math:`i \geq j`:
 
-- :attr:`Nr` values: Quadrupole function :math:`w_{ij}(r)`
+- ``Nr`` values: Quadrupole function :math:`w_{ij}(r)`
 
-  * Tabulated as :math:`w(r)` (NOT scaled by distance)  
-  * Units: electron density·Angstrom²
+  * Tabulated as :math:`w(r)` (NOT scaled by distance)
+  * Units: eV\ :math:`^{1/2}`/Å²
   * Same ordering as pair potentials
 
+These units follow from the energy expression: :math:`\mu` and :math:`\lambda` have units of eV\ :math:`^{1/2}`, so their squared contributions have units of energy.
 
 Table format
 -------------
@@ -141,7 +141,7 @@ GPUMD supports the standard `ADP format <https://docs.lammps.org/pair_adp.html>`
 
 .. note::
 
-   The user needs to modify the first line of the potential file as follows:
+   The user needs to modify the first line of the potential file as follows::
 
      adp <num_types> <list of elements>
 
@@ -158,14 +158,14 @@ To use an ADP potential in GPUMD, specify it in the :file:`run.in` input file::
 
     potential <potential_file>
 
-where :attr:`<potential_file>` is the path to the ADP potential file.
+where ``<potential_file>`` is the path to the ADP potential file.
 
 Examples
-^^^^^^^^
+--------
 
 **Single-element system (pure Ta)**::
 
-    potential Ta.adp
+    potential Ta.adp.txt
 
 **Multi-element system (Cu-Ta alloy)**::
 
@@ -173,15 +173,16 @@ Examples
 
 **Multi-element system (U-Mo alloy)**::
 
-    potential U_Mo.adp
+    potential U_Mo.alloy.adp_cor.txt
 
 .. note::
 
    Element types are automatically matched between :file:`model.xyz` and the ADP potential file based on element symbols. The order and number of atom types in :file:`model.xyz` can be different from those in the potential file.
 
-References
-----------
+.. only:: html
 
-.. [Pun2015] G. P. Pun, K. A. Darling, L. J. Kecskes, and Y. Mishin, "Angular-dependent interatomic potential for the Cu–Ta system and its application to structural stability of nano-crystalline alloys," Acta Mater. 100, 377 (2015).
+   .. rubric:: References
 
-.. [Starikov2018] S. V. Starikov, L. N. Kolotova, A. Y. Kuksin, D. E. Smirnova, and V. I. Tseplyaev, "Atomistic simulation of cubic and tetragonal phases of U-Mo alloy: Structure and thermodynamic properties," J. Nucl. Mater. 499, 451 (2018).
+.. [Pun2015] G\. P. Pun, K. A. Darling, L. J. Kecskes, and Y. Mishin, "Angular-dependent interatomic potential for the Cu–Ta system and its application to structural stability of nano-crystalline alloys," Acta Mater. 100, 377 (2015).
+
+.. [Starikov2018] S\. V. Starikov, L. N. Kolotova, A. Y. Kuksin, D. E. Smirnova, and V. I. Tseplyaev, "Atomistic simulation of cubic and tetragonal phases of U-Mo alloy: Structure and thermodynamic properties," J. Nucl. Mater. 499, 451 (2018).
