@@ -220,7 +220,8 @@ def test_nep_txt_round_trip(tmp_path):
     path = tmp_path / "nep.txt"
     m.save_nep_txt(str(path), nn_r, nn_a)
     lines = path.read_text().splitlines()
-    assert lines[1].split() == ["zbl", "0", "0"]
+    assert lines[:3] == ["nep 3 Cr Co Ni", "format_version 1", "model nep"]
+    assert next(ln for ln in lines[:10] if ln.startswith("zbl")).split() == ["zbl", "0", "0"]
     tail = np.array([float(x) for x in lines[-60:]]).reshape(6, 10)
     assert np.allclose(tail, np.array(rows))
 

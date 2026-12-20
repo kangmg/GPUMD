@@ -90,7 +90,7 @@ def train_qnep(
     datasets: QNEPDatasets,
     config: QNEPRunConfig,
 ) -> QNEPTrainingResult:
-    validate_gpumd_export(model)
+    validate_gpumd_export(model, allow_subnormal_flush=True)
     validate_output_dir(config)
     identities = validate_datasets(datasets, model, config)
     initial_model_hash = model_content_hash(model.state_dict())
@@ -127,7 +127,14 @@ def train_qnep(
         optimizer_step = resume_state.optimizer_step
         best_metric = resume_state.best_metric
         best_epoch = resume_state.best_epoch
-        best_model_state = resume_state.best_model_state
+        best_model_state = dict(resume_state.best_model_state)
+        if (
+            "nep.energy_reference" not in best_model_state
+            and "nep.energy_reference" in model.state_dict()
+        ):
+            best_model_state["nep.energy_reference"] = torch.zeros_like(
+                model.nep.energy_reference
+            ).cpu()
         patience_count = resume_state.patience_count
         history = list(resume_state.metrics_history)
 

@@ -51,6 +51,8 @@ def test_legacy_checkpoint_resume_publishes_native_without_an_optimizer_step(
     payload = torch.load(initial.training_checkpoint_path, weights_only=True)
     payload["producer_version"] = "1.0.5a1+qnep2"
     payload["model_config"].pop("sqrt_epsilon_inf", None)
+    payload["model_state"].pop("nep.energy_reference", None)
+    payload["best_model_state"].pop("nep.energy_reference", None)
     legacy_path = tmp_path / "legacy.training.pt"
     torch.save(payload, legacy_path)
 
@@ -131,7 +133,9 @@ def test_reference_cli_exports_explicit_native_path_and_preserves_checkpoint(
 
     assert result.returncode == 0, result.stderr
     assert "nep=final.txt" in result.stdout
-    assert (tmp_path / "final.txt").read_text().startswith("nep4_charge2 2 H O\n")
+    assert (tmp_path / "final.txt").read_text().startswith(
+        "nep 2 H O\nformat_version 1\nmodel qnep2\n"
+    )
     assert not (tmp_path / "nep.txt").exists()
     checkpoint = load_checkpoint(tmp_path / "internal.pt")
     assert checkpoint.config.neuron == 3

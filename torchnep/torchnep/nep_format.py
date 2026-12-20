@@ -17,10 +17,53 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+
+FLOAT32_MIN_SUBNORMAL = float(np.finfo(np.float32).smallest_subnormal)
+FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def flush_float32_underflow(value: float) -> float:
+    """Flush non-zero float64 values that underflow float32 to exact 0.0.
+
+    Matches GPUMD's ``NEP_Model_File`` ``to_float()`` requirement
+    (``value == 0.0 || static_cast<float>(value) != 0.0f``) with safety
+    against decimal formatting rounding near half-ULP of the smallest
+    float32 subnormal.
+    """
+    v = float(value)
+    if v == 0.0:
+        return 0.0
+    if not math.isfinite(v):
+        return v
+    if abs(v) < FLOAT32_MIN_SUBNORMAL:
+        return 0.0
+    if abs(v) <= FLOAT32_MAX and float(np.float32(v)) == 0.0:
+        return 0.0
+    return v
+
+
+def sanitize_float32_array(values: np.ndarray) -> np.ndarray:
+    """Return a float64 copy of ``values`` with float32 underflows flushed to 0.0."""
+    arr = np.asarray(values, dtype=np.float64).copy()
+    finite = np.isfinite(arr)
+    abs_arr = np.abs(arr)
+    subnormal = finite & (arr != 0.0) & (abs_arr < FLOAT32_MIN_SUBNORMAL)
+    in_range = finite & (arr != 0.0) & ~subnormal & (abs_arr <= FLOAT32_MAX)
+    if np.any(in_range):
+        with np.errstate(over="ignore", under="ignore"):
+            under_f32 = arr[in_range].astype(np.float32) == np.float32(0.0)
+        if np.any(under_f32):
+            idx = np.flatnonzero(in_range)[under_f32]
+            arr.reshape(-1)[idx] = 0.0
+    if np.any(subnormal):
+        arr[subnormal] = 0.0
+    arr[arr == 0.0] = 0.0
+    return arr
 
 
 @dataclass(frozen=True)
@@ -73,6 +116,20 @@ _LEGACY_MODELS = {
 }
 
 _MODEL_TO_LEGACY = {v: k for k, v in _LEGACY_MODELS.items()}
+
+# Canonical GPUMD NEP_Model_File::calculate_layout table:
+# model_name -> (extra_inputs, extra_outputs, globals_count, ann_count)
+_MODEL_LAYOUTS: dict[str, tuple[int, int, int, int]] = {
+    "nep": (0, 0, 1, 1),
+    "nep_temperature": (1, 0, 1, 1),
+    "qnep1": (0, 1, 2, 1),
+    "qnep2": (0, 1, 2, 1),
+    "qnep3": (0, 1, 2, 1),
+    "nep_dipole": (0, 0, 1, 1),
+    "nep_polarizability": (0, 0, 1, 2),
+    "nep_vdw": (0, 1, 1, 1),
+    "qnep3_vdw": (0, 2, 2, 1),
+}
 
 
 def _strip_lines(text: str) -> list[list[str]]:
@@ -235,6 +292,9 @@ def _parse_format_v1(records: list[list[str]], path: str | Path) -> ParsedNEPFil
             f"{path}: unsupported format_version {fields.get('format_version')!r}"
         )
     model_name = fields.get("model", ["nep"])[0].lower()
+    if model_name not in _MODEL_LAYOUTS:
+        raise ValueError(f"{path}: unsupported model {model_name!r}")
+    extra_inputs, extra_outputs, globals_cnt, ann_count = _MODEL_LAYOUTS[model_name]
     has_zbl, zbl_in, zbl_out, zbl_tw, zbl_flex = _parse_zbl(fields.get("zbl"))
     rc_r, rc_a, rc_r_pt, rc_a_pt, mn_r, mn_a = _parse_cutoff(
         fields["cutoff"], num_types, path
@@ -243,7 +303,7 @@ def _parse_format_v1(records: list[list[str]], path: str | Path) -> ParsedNEPFil
     br, ba = int(fields["basis_size"][0]), int(fields["basis_size"][1])
     lmax_flags = _parse_lmax(fields["l_max"])
     num_neurons = int(fields["ann"][0])
-    dim = _descriptor_dim(nr, na, lmax_flags)
+    dim = _descriptor_dim(nr, na, lmax_flags) + extra_inputs
     if "energy_reference" in fields:
         energy_ref = np.asarray(
             [float(x) for x in fields["energy_reference"]], dtype=np.float64
@@ -259,16 +319,27 @@ def _parse_format_v1(records: list[list[str]], path: str | Path) -> ParsedNEPFil
     q_scaler = blocks["q_scaler"]
     zbl_params = blocks.get("zbl_parameters")
 
+    c2_sz = (nr + 1) * (br + 1) * num_types**2
+    c3_sz = (na + 1) * (ba + 1) * num_types**2
+    ann_only = (
+        num_types * (dim + 2 + extra_outputs) * num_neurons + globals_cnt
+    ) * ann_count
     has_c3 = lmax_flags[0] > 0
     if not has_c3:
-        # Upstream converter writes c3 even if angular dim is 0 only when l_max >= 2;
-        # check size to stay exact for both radial-only and full models.
-        c2_sz = (nr + 1) * (br + 1) * num_types**2
-        c3_sz = (na + 1) * (ba + 1) * num_types**2
-        extra_out = 1 if model_name in ("qnep1", "qnep2", "qnep3") else 0
-        globals_cnt = 2 if model_name in ("qnep1", "qnep2", "qnep3") else 1
-        ann_only = num_types * (dim + 2 + extra_out) * num_neurons + globals_cnt
+        # Upstream converter/exporter writes c3 even if angular dim is 0 in
+        # some models; check size against exact model layout.
         has_c3 = len(raw_params) == ann_only + c2_sz + c3_sz
+    expected_params = ann_only + c2_sz + (c3_sz if has_c3 else 0)
+    if len(raw_params) != expected_params:
+        raise ValueError(
+            f"{path}: parameter block has {len(raw_params)} values "
+            f"(expected {expected_params} for model {model_name!r})"
+        )
+    if len(q_scaler) != dim:
+        raise ValueError(
+            f"{path}: q_scaler block has {len(q_scaler)} values "
+            f"(expected {dim} for model {model_name!r})"
+        )
 
     legacy_params = _reorder_c_blocks(
         raw_params, num_types, nr, br, na, ba, has_c3, to_channel_major=False
@@ -352,18 +423,18 @@ def parse_nep_txt(path: str | Path) -> ParsedNEPFile:
     num_neurons = int(records[idx][1])
     idx += 1
 
-    dim = _descriptor_dim(nr, na, lmax_flags)
+    extra_inputs, extra_outputs, globals_cnt, ann_count = _MODEL_LAYOUTS[model_name]
+    dim = _descriptor_dim(nr, na, lmax_flags) + extra_inputs
     vals = np.asarray([float(tok) for row in records[idx:] for tok in row], dtype=np.float64)
-    extra_out = 1 if model_name in ("qnep1", "qnep2", "qnep3") else 0
-    globals_cnt = 2 if model_name in ("qnep1", "qnep2", "qnep3") else 1
-    ann_size = (dim + 2 + extra_out) * num_neurons
+    ann_size = (dim + 2 + extra_outputs) * num_neurons
     ann_types = 1 if is_nep3 else num_types
     c2_sz = (nr + 1) * (br + 1) * num_types**2
     c3_sz = (na + 1) * (ba + 1) * num_types**2
     zbl_cnt = 5 * num_types * (num_types + 1) if zbl_flex else 0
 
-    n_params_with_c3 = ann_types * ann_size + globals_cnt + c2_sz + c3_sz
-    n_params_no_c3 = ann_types * ann_size + globals_cnt + c2_sz
+    ann_total = (ann_types * ann_size + globals_cnt) * ann_count
+    n_params_with_c3 = ann_total + c2_sz + c3_sz
+    n_params_no_c3 = ann_total + c2_sz
     if len(vals) == n_params_with_c3 + dim + zbl_cnt:
         n_params = n_params_with_c3
     elif lmax_flags[0] == 0 and len(vals) == n_params_no_c3 + dim + zbl_cnt:
@@ -447,7 +518,8 @@ def format_v1_header_and_blocks(
             f"basis_size {basis_size_radial} {basis_size_angular}",
             "l_max " + " ".join(l_max_tokens),
             f"ann {num_neurons} 0",
-            "energy_reference " + " ".join(f"{float(v):.17g}" for v in energy_reference),
+            "energy_reference "
+            + " ".join(f"{flush_float32_underflow(float(v)):.17g}" for v in energy_reference),
             f"@ parameters {len(parameters_channel_major)}",
             *parameters_channel_major,
             f"@ q_scaler {len(q_scaler)}",

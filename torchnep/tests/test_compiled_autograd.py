@@ -178,3 +178,30 @@ def test_compiled_flexible_zbl_table(tmp_path):
                              if k != "zbl_flexible"}, strict=False)
     r_u = _run(caf_u.compute_properties, store_u.collate(list(range(len(frames)))))
     assert _rel(r_u["forces"].detach(), r_c["forces"].detach()) > 1e-3
+
+
+def test_compiled_includes_distinct_energy_reference(tmp_path):
+    """CompiledAutogradForce through Inductor includes distinct per-type energy_reference."""
+    model, store, caf = _setup(tmp_path, n_frames=8)
+    with torch.no_grad():
+        model.energy_reference.copy_(
+            torch.tensor([-3.25, -7.5, -1.125], dtype=model.b1.dtype, device=model.b1.device)
+        )
+    batch = store.collate(list(range(8)))
+    model.zero_grad(set_to_none=True)
+    r_e = _run(model.compute_properties, batch)
+    _loss(r_e, batch).backward()
+    g_e = {n: p.grad.detach().clone()
+           for n, p in model.named_parameters() if p.grad is not None}
+
+    model.zero_grad(set_to_none=True)
+    r_c = _run(caf.compute_properties, batch)
+    _loss(r_c, batch).backward()
+    g_c = {n: p.grad.detach().clone()
+           for n, p in model.named_parameters() if p.grad is not None}
+
+    for key in ("Ei", "Etot", "forces", "virial"):
+        assert _rel(r_e[key].detach(), r_c[key].detach()) < 1e-4, key
+    for n in g_e:
+        denom = max(g_e[n].abs().max().item(), 1e-12)
+        assert (g_e[n] - g_c[n]).abs().max().item() / denom < 1e-3, n
